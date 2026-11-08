@@ -20,7 +20,7 @@ def main():
         df = ds.get_train_df(flatten_ppi=True); print(df.shape); print(list(df.columns[:6]), "...", list(df.columns[90:]))
         print(df[["APP", "QUIC_VERSION", "PACKETS", "PACKETS_REV", "PPI_LEN"]].head()); print("QUIC_VERSION values:", df.QUIC_VERSION.value_counts().to_dict())
         print("first flow  IPT:", df.iloc[0][[f"IPT_{i}" for i in range(1, 11)]].tolist()); print("            DIR:", df.iloc[0][[f"DIR_{i}" for i in range(1, 11)]].tolist())
-        print("            SIZE:", df.iloc[0][[f"SIZE_{i}" for i in range(1, 11)]].tolist()); print("apps:", df.APP.nunique(), "background:", [x for x in df.APP.unique() if "background" in x])
+        print("            SIZE:", df.iloc[0][[f"SIZE_{i}" for i in range(1, 11)]].tolist()); print("apps:", df.APP.nunique(), "background:", [x for x in df.APP.unique() if "background" in str(x).lower()])
     elif c == "extract":
         if a.synthetic: data.make_synthetic(cfg); print("synthetic weeks written")
         else:

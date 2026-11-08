@@ -98,7 +98,8 @@ def flow_stats(seq):
 
 
 def fit_scaler(seq_tr, mtu=1500):
-    ipt = np.log1p(seq_tr[..., 2][seq_tr[..., 0] > 0])
+    ipt_values = seq_tr[..., 2][seq_tr[..., 0] > 0]
+    ipt = np.log1p(np.clip(ipt_values, 0, None))
     st = flow_stats(seq_tr)
     return dict(ipt_max=float(np.percentile(ipt, 99.9)) if ipt.size else 1.0, mtu=float(mtu),
                 st_mean=st.mean(0), st_std=st.std(0) + 1e-6)
@@ -130,8 +131,15 @@ def build_dataset(cfg):
     proc = Path(cfg["paths"]["processed"])
     wk = {}
     for w in d["weeks"]:
-        z = np.load(proc / f"week_{w}.npz", allow_pickle=False)
-        seq, app, qver, tpos, pkts = z["seq"], z["app"], z["qver"], z["tpos"], z["pkts"]
+        z = np.load(proc / f"week_{w}.npz", allow_pickle=True)
+        seq = z["seq"]
+        app = z["app"]
+        qver = np.array([
+            int(x, 0) if isinstance(x, (str, np.str_)) else int(x)
+            for x in z["qver"]
+        ], dtype=np.int64)
+        tpos = z["tpos"]
+        pkts = z["pkts"]
         keep = ((seq[..., 0] > 0).sum(1) >= d["min_ppi_len"]) & (np.char.find(app.astype(str), "background") < 0)
         wk[w] = dict(seq=seq[keep], app=app[keep], qver=qver[keep], tpos=tpos[keep], pkts=pkts[keep])
     # --- class selection (frequency + presence in every later week) ---
@@ -140,7 +148,7 @@ def build_dataset(cfg):
     for w in d["weeks"][1:]:
         ok = [a for a in ok if cnt[w].get(a, 0) >= d["min_other"]]
     classes = sorted(ok)
-    n_novel = min(d["n_novel"], max(2, len(classes) // 4))
+    n_novel = min(d["n_novel"], len(classes) - 1)
     perm = rng.permutation(len(classes))
     novel_names = sorted(classes[i] for i in perm[:n_novel])
     base_names = sorted(c for c in classes if c not in novel_names)

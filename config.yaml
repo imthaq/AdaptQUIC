@@ -13,7 +13,7 @@ data:
   size: XS                 # CESNET-QUIC22 dataset size in cesnet-datazoo (XS ~ 10M flows over 4 weeks)
   weeks: [44, 45, 46, 47]
   samples_per_week: 600000 # random subset pulled from datazoo per week
-  min_w44: 400             # class must have >= this many flows in the W44 sample
+  min_w44: 150             # class must have >= this many flows in the W44 sample
   min_other: 150           # ... and >= this many in each of W45-W47
   cap_base_w44: 1500       # per-class cap, base classes, W44  (split 70/15/15)
   cap_base_other: 500      # per-class cap, base classes, W45-47 (split 50/50 stream/eval)
@@ -83,7 +83,7 @@ latency:
 profiles:
   smoke:                   # tiny synthetic run to check the pipeline end-to-end (minutes on CPU)
     seeds: 2
-    data: {min_w44: 60, min_other: 30, cap_base_w44: 200, cap_base_other: 80, cap_novel_w44: 120, cap_novel_other: 40, n_novel: 6}
+    data: {min_w44: 150, min_other: 150, cap_base_w44: 200, cap_base_other: 80, cap_novel_w44: 120, cap_novel_other: 40, n_novel: 6}
     train: {epochs: 3, patience: 2, batch: 128}
     fewshot: {episodes: 40, finetune_episodes: 3, finetune_steps: 5, protonet_steps: 60, k_list: [1, 5, 15]}
     openset: {knn_ref: 3000}
