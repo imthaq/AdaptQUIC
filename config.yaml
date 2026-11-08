@@ -1,0 +1,97 @@
+# AdaptQUIC Phase 3 - single source of truth for every experiment.
+# Profiles at the bottom override the defaults:  --profile smoke | fast | full
+seed: 42
+
+paths:
+  raw: data/raw            # cesnet-datazoo download root
+  processed: data/processed
+  results: results
+  figures: figures
+  ckpt: checkpoints
+
+data:
+  size: XS                 # CESNET-QUIC22 dataset size in cesnet-datazoo (XS ~ 10M flows over 4 weeks)
+  weeks: [44, 45, 46, 47]
+  samples_per_week: 600000 # random subset pulled from datazoo per week
+  min_w44: 400             # class must have >= this many flows in the W44 sample
+  min_other: 150           # ... and >= this many in each of W45-W47
+  cap_base_w44: 1500       # per-class cap, base classes, W44  (split 70/15/15)
+  cap_base_other: 500      # per-class cap, base classes, W45-47 (split 50/50 stream/eval)
+  cap_novel_w44: 600       # per-class cap, novel classes, W44 (split 70/30)
+  cap_novel_other: 200     # per-class cap, novel classes, W45-47
+  n_novel: 22              # number of held-out novel services (Phase 2: 80 base / 22 novel)
+  min_ppi_len: 5           # drop flows with < 5 packets
+  mtu: 1500
+  split_seed: 1234
+
+model:
+  embed_dim: 256
+  widths: [64, 128, 256]
+  n_stats: 16
+
+train:
+  epochs: 25
+  batch: 512
+  lr: 0.002
+  wd: 0.0001
+  patience: 4
+  arcface_s: 30.0
+  arcface_m: 0.3
+  triplet_margin: 0.3
+  jitter: 0.05             # +-5% server packet size augmentation (Phase 2, View 3)
+
+seeds: 10
+
+fewshot:
+  n_way: 5
+  k_list: [1, 3, 5, 10, 15]
+  n_query: 15
+  episodes: 1000
+  finetune_episodes: 40
+  finetune_steps: 20
+  protonet_steps: 1500
+
+openset:
+  fractions: [0.1, 0.2, 0.3, 0.4, 0.5]
+  tpr: 0.95
+  knn_k: 5
+  knn_ref: 20000
+
+drift:
+  batch: 500
+  ref_size: 600
+  n_perm: 200
+  alpha: 0.01
+  adwin_delta: 0.002
+  audit: 100               # labelled flows requested after an MMD alert (Tier 2 input)
+  query_m: 200             # uncertainty-sampled labels per adapter update
+  replay_per_class: 20
+  buffer_batches: 3
+  lora_rank: 4
+  lora_alpha: 8
+  lora_steps: 40
+  lora_lr: 0.002
+  max_stream_batches_per_week: 40
+  control_batches: 10      # held-out W44 batches used as "no-drift" control
+  retrain_seeds: 3
+  inject: false
+
+latency:
+  n_flows: 2000
+  warmup: 200
+
+profiles:
+  smoke:                   # tiny synthetic run to check the pipeline end-to-end (minutes on CPU)
+    seeds: 2
+    data: {min_w44: 60, min_other: 30, cap_base_w44: 200, cap_base_other: 80, cap_novel_w44: 120, cap_novel_other: 40, n_novel: 6}
+    train: {epochs: 3, patience: 2, batch: 128}
+    fewshot: {episodes: 40, finetune_episodes: 3, finetune_steps: 5, protonet_steps: 60, k_list: [1, 5, 15]}
+    openset: {knn_ref: 3000}
+    drift: {alpha: 0.05, n_perm: 50, lora_steps: 10, max_stream_batches_per_week: 5, control_batches: 3, retrain_seeds: 1, batch: 150, ref_size: 200, audit: 40, query_m: 60, replay_per_class: 5}
+    latency: {n_flows: 200, warmup: 20}
+  fast:                    # dry run on real data / short on time
+    seeds: 5
+    train: {epochs: 15}
+    fewshot: {episodes: 300}
+    drift: {retrain_seeds: 2}
+  full: {}
