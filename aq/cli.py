@@ -29,6 +29,8 @@ def main():
     else:
         ds = data.DS(cfg)
         if c == "train": E.cmd_train(cfg, ds)
+        elif c == "baselines": E.cmd_baselines(cfg, ds)
+        elif c == "x1": E.cmd_x1(cfg, ds)
         else: raise SystemExit(f"unknown command {c}")
 
 
