@@ -40,6 +40,7 @@ def main():
         elif c == "analyze": E.cmd_analyze(cfg, ds)
         elif c == "stats": Rp.cmd_stats(cfg)
         elif c == "figures": Rp.cmd_figures(cfg)
+        elif c == "tables": Rp.cmd_tables(cfg)
         else: raise SystemExit(f"unknown command {c}")
 
 

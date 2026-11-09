@@ -166,3 +166,63 @@ def cmd_figures(cfg):
         g = a[(a.analysis == "flow_length") & (a.split == "b44_test")]; ax[1].bar(g.a, g.value); ax[1].set_title("macro-F1 by total flow length", fontsize=8); save(cfg, fig, "fig11_error_analysis")
     print("[figures] saved to", cfg["paths"]["figures"])
 
+
+# ======================================= TABLES ========================================================
+def md_table(df): return df.to_markdown(index=False) if hasattr(df, "to_markdown") else df.to_string(index=False)
+
+
+def cmd_tables(cfg):
+    out = []; P = Path(cfg["paths"]["results"]); man = json.load(open(Path(cfg["paths"]["processed"]) / "manifest.json"))
+    out += ["# Auto-generated result tables\n", "## Dataset / splits\n", f"Classes: {man['n_classes']} ({man['n_base']} base / {man['n_novel']} novel).\n"]
+    out.append(md_table(pd.DataFrame([dict(split=k, flows=v, classes=man["classes_per_split"][k]) for k, v in man["counts"].items()])) + "\n")
+    def summary(exp, metrics, by=("method", "setting"), title=None, filt=None):
+        d = rd(cfg, exp)
+        if d is None: return
+        d = d[d.metric.isin(metrics)]; d = d if filt is None else filt(d)
+        g = d.groupby(list(by) + ["metric"]).value.agg(["mean", "std", "count"]).reset_index(); g["value"] = [fmt(m, s) for m, s in zip(g["mean"], g["std"])]
+        t = g.pivot_table(index=list(by), columns="metric", values="value", aggfunc="first").reset_index(); out.append(f"## {title or exp}\n"); out.append(md_table(t) + "\n")
+    summary("baselines", ["macro_f1", "accuracy", "kappa"], title="Baselines (closed set; mean ± sd over seeds)")
+    summary("x1", ["macro_f1", "f1_gap"], title="X1: random vs forward-chained split")
+    summary("x2", ["macro_f1"], title="X2: few-shot macro-F1", filt=lambda d: d[d.setting.isin([f"5way_k{k}" for k in cfg["fewshot"]["k_list"]] + [f"all_k{k}" for k in cfg["fewshot"]["k_list"]] + ["all_full"])])
+    summary("x3", ["auroc", "aupr", "fpr95", "openset_f1"], title="X3: open-set rejection", filt=lambda d: d[d.setting.str.endswith("u30")])
+    summary("x4", ["detected", "detect_delay_flows", "far_control", "far_stable", "far_per_10k", "n_updates", "labels_total", "f1_w44_before", "f1_w44_after", "bwt", "f1_w45", "f1_w46", "f1_w47"], by=("method", "setting"), title="X4: drift detection and recovery")
+    summary("x5", ["macro_f1"], title="X5: QUIC-version shift")
+    summary("x6", ["median_ms", "p95_ms", "p99_ms", "pre_median_ms", "embed_median_ms", "decide_median_ms", "throughput_fps", "size_mb", "peak_rss_mb"], title="X6: CPU latency (1 thread)")
+    for e in ("a1", "a2", "a5", "a6"):
+        d = rd(cfg, e)
+        if d is not None: summary(e, sorted(d.metric.unique()), title=f"Ablation {e.upper()}")
+    s = rd(cfg, "stats_table")
+    if s is not None:
+        cols = [c for c in ["exp", "comparison", "setting", "metric", "n", "mean_diff", "ci_lo", "ci_hi", "cohen_d", "test", "p", "p_holm", "significant_holm"] if c in s.columns]
+        out.append("## Significance tests (paired over seeds, Holm-corrected within experiment)\n"); out.append(md_table(s[cols].round(4)) + "\n")
+    # ---- targets
+    t = []
+    x2 = rd(cfg, "x2")
+    if x2 is not None:
+        up = x2[(x2.method == "supervised_upper") & (x2.metric == "macro_f1")].value.mean(); a = x2[(x2.method == "adaptquic") & (x2.metric == "macro_f1") & (x2.setting == "all_k15")].value.mean()
+        t.append(dict(target="T1 few-shot within 5 pts of supervised upper bound (22-way, K=15)", value=f"{a:.3f} vs {up:.3f} (gap {100*(up-a):.1f} pts)", met=bool(up - a <= 0.05)))
+    x4 = rd(cfg, "x4")
+    if x4 is not None:
+        g = x4[(x4.method == "adaptquic") & (x4.setting == "stream")].pivot_table(index="seed", columns="metric", values="value")
+        if "f1_w45" in g: t.append(dict(target="T2a macro-F1 on W45 within 5 pts of W44 baseline after adaptation", value=f"{g.f1_w45.mean():.3f} vs {g.f1_w44_before.mean():.3f}", met=bool(g.f1_w44_before.mean() - g.f1_w45.mean() <= 0.05)))
+        if "far_stable" in g: t.append(dict(target="T2b false-alarm rate < 5% on stable weeks (and W44 control)", value=f"stable {g.far_stable.mean():.3f} / control {g.far_control.mean():.3f}", met=bool(max(g.far_stable.mean(), g.far_control.mean()) < 0.05)))
+    x6 = rd(cfg, "x6")
+    if x6 is not None:
+        g = x6[(x6.method == "eager") & (x6.setting == "per_flow_b1")].pivot_table(index="seed", columns="metric", values="value")
+        t.append(dict(target="T3 median per-flow latency <= 5 ms (1 CPU thread)", value=f"{g.median_ms.mean():.2f} ms (p95 {g.p95_ms.mean():.2f})", met=bool(g.median_ms.mean() <= 5)))
+    if t: out += ["## Phase 2 targets\n", md_table(pd.DataFrame(t)) + "\n"]
+    # ---- comparison with published numbers
+    lit = [dict(paper="E2 Universal Embedding (Luxemburk 2025)", reported="94.83% acc., unseen domains (SNI), 33.7M flows", ours="", caveat="different task (domain recognition), data scale, class set"),
+           dict(paper="E4 Taming Volatility (Jozsa 2025)", reported="95.2% macro-F1 (federated, 7 classes); 97.5% centralised", ours="", caveat="7 service classes, 2 weeks, federated"),
+           dict(paper="E5 CL-MetaFlow (Li 2025)", reported="0.620 macro-F1, 5-way 5-shot", ours="", caveat="VPN/Tor TCP data, not QUIC; different classes"),
+           dict(paper="E9 Pettorru (2025)", reported="91.55% acc., compact CNN, 5 classes", ours="", caveat="UC Davis QUIC, 5 Google services, random split")]
+    b = rd(cfg, "baselines"); x2 = rd(cfg, "x2"); ours = {}
+    if b is not None:
+        v = b[(b.method == "adaptquic_proto") & (b.setting == "b44_test")].pivot_table(index="seed", columns="metric", values="value"); ours[0] = f"closed-set b44_test: acc {v.accuracy.mean():.3f}, F1 {v.macro_f1.mean():.3f}"
+        v = b[(b.method == "cnn1d_e9") & (b.setting == "b44_test")].pivot_table(index="seed", columns="metric", values="value"); ours[3] = f"our E9-style CNN, b44_test: acc {v.accuracy.mean():.3f}"
+        v = b[(b.method == "mlp") & (b.setting == "b44_test")].pivot_table(index="seed", columns="metric", values="value"); ours[1] = f"our MLP baseline, b44_test: F1 {v.macro_f1.mean():.3f}"
+    if x2 is not None:
+        v = x2[(x2.method == "adaptquic") & (x2.setting == "5way_k5") & (x2.metric == "macro_f1")].value; ours[2] = f"AdaptQUIC 5-way 5-shot (novel QUIC services): F1 {v.mean():.3f}"
+    for i, r in enumerate(lit): r["ours"] = ours.get(i, "")
+    out += ["## Comparison with existing research (not like-for-like; see caveats)\n", md_table(pd.DataFrame(lit)) + "\n"]
+    (P / "tables.md").write_text("\n".join(out)); print("[tables] written to", P / "tables.md")
