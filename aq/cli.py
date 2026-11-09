@@ -9,7 +9,7 @@ def main():
     ap.add_argument("--synthetic", action="store_true", help="use fake data (smoke test only)"); ap.add_argument("--weeks", type=int, nargs="*")
     ap.add_argument("--which", nargs="*"); ap.add_argument("--inject", action="store_true")
     a = ap.parse_args(); cfg = load_cfg(a.config, a.profile)
-    from . import data, experiments as E
+    from . import data, experiments as E, reporting as Rp
     c = a.cmd
     if c == "verify":                                       # inspect the real dataset BEFORE the big extraction
         from cesnet_datazoo.datasets import CESNET_QUIC22
@@ -38,6 +38,7 @@ def main():
         elif c == "x6": E.cmd_x6(cfg, ds)
         elif c == "ablate": E.cmd_ablate(cfg, ds, tuple(a.which) if a.which else ("a1", "a2", "a5", "a6"))
         elif c == "analyze": E.cmd_analyze(cfg, ds)
+        elif c == "stats": Rp.cmd_stats(cfg)
         else: raise SystemExit(f"unknown command {c}")
 
 
