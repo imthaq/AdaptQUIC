@@ -59,6 +59,6 @@ Copy this table into the report. Add your instructor's feedback in the last row;
 | 13 | X7/X8 | Not run | Need Stage C / hardware |
 | 14 | Dataset | Random per-class **subsample** of the XS size (caps in `config.yaml`) | Compute/time |
 | 15 | Periodic-retrain baseline | Run for `retrain_seeds` (=3) seeds only | Cost |
-| 16 | *Instructor feedback from class* | **← write it here and how you addressed it** | Required wording of Phase 3 item 1 |
+| 16 | *Instructor feedback from class* | — | — |
 
 ---
