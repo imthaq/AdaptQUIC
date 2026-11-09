@@ -1,0 +1,45 @@
+analysis,split,a,b,value
+confusion_pair,b44_test,68,13,79.0
+confusion_pair,b44_test,62,49,52.0
+confusion_pair,b44_test,13,68,50.0
+confusion_pair,b44_test,41,49,35.0
+confusion_pair,b44_test,50,49,30.0
+confusion_pair,b44_test,28,66,26.0
+confusion_pair,b44_test,4,68,26.0
+confusion_pair,b44_test,41,62,25.0
+confusion_pair,b44_test,70,21,23.0
+confusion_pair,b44_test,62,41,23.0
+flow_length,b44_test,0-10 pkts,285,0.3724987467288042
+flow_length,b44_test,10-30 pkts,5380,0.7259986944635525
+flow_length,b44_test,30-100 pkts,2984,0.6788254007442108
+flow_length,b44_test,100-1000000 pkts,1443,0.6249193596223436
+occlusion,b44_test,size,,0.620292751841588
+occlusion,b44_test,direction,,0.6287491266499925
+occlusion,b44_test,iat,,0.4803390301451773
+occlusion,b44_test,flow_stats_branch,,0.031139353159203798
+position_occlusion,b44_test,packets 1-5,,0.28641510273760273
+position_occlusion,b44_test,packets 6-15,,0.35391110075464555
+position_occlusion,b44_test,packets 16-30,,0.143274816824579
+reference_f1,b44_test,,,0.7289044361722297
+confusion_pair,b45_eval,99,98,215.0
+confusion_pair,b45_eval,98,97,208.0
+confusion_pair,b45_eval,100,99,183.0
+confusion_pair,b45_eval,68,13,79.0
+confusion_pair,b45_eval,62,49,58.0
+confusion_pair,b45_eval,77,97,57.0
+confusion_pair,b45_eval,41,49,47.0
+confusion_pair,b45_eval,70,21,45.0
+confusion_pair,b45_eval,18,97,44.0
+confusion_pair,b45_eval,97,67,38.0
+flow_length,b45_eval,0-10 pkts,348,0.25236875551289595
+flow_length,b45_eval,10-30 pkts,7074,0.6817376843345124
+flow_length,b45_eval,30-100 pkts,3832,0.6242055633198931
+flow_length,b45_eval,100-1000000 pkts,2078,0.5281432755097323
+occlusion,b45_eval,size,,0.5751818080262407
+occlusion,b45_eval,direction,,0.5917428410049179
+occlusion,b45_eval,iat,,0.4442327061686906
+occlusion,b45_eval,flow_stats_branch,,0.02884830728157939
+position_occlusion,b45_eval,packets 1-5,,0.26264074632757184
+position_occlusion,b45_eval,packets 6-15,,0.31460726322991284
+position_occlusion,b45_eval,packets 16-30,,0.13471394395436165
+reference_f1,b45_eval,,,0.6770162833622867
