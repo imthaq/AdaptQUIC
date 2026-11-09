@@ -286,3 +286,83 @@ def cmd_x6(cfg, ds, exp="x6"):
     rows += R(exp, "model", "size", 0, params=n_params(model), size_mb=n_params(model) * 4 / 1e6, peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
     log_rows(cfg, exp, rows); np.savez(Path(cfg["paths"]["results"]) / "x6_raw.npz", **raw_out)
     print("[x6]", {r["metric"]: round(r["value"], 3) for r in rows if r["method"] == "eager" and r["setting"] == "per_flow_b1"})
+
+
+# ===================================== ABLATIONS ==================================================
+def cmd_ablate(cfg, ds, which=("a1", "a2", "a5", "a6")):
+    nv = list(ds.novel_ids); pools = novel_pools(ds); f = cfg["fewshot"]; o = cfg["openset"]; nb = ds.n_base; classes = np.arange(nb)
+    Xtr, Str, ytr, _ = ds.get("b44_train"); Xva, Sva, yva, _ = ds.get("b44_val")
+    if "a1" in which:                                                 # backbone / pre-training objective
+        exp = "a1"; reset_results(cfg, exp)
+        for s in seeds_of(cfg):
+            rng = np.random.default_rng(1100 + s); rows = []
+            for name, loss in (("arcface", "arcface"), ("cross_entropy", "ce"), ("triplet", "triplet"), ("random_init", "random")):
+                ck = get_ck(cfg, ds, loss, s); E = {k: embed(ck["model"], *v[:2]) for k, v in pools.items()}
+                a, _ = episodic_eval(E["tr"], pools["tr"][2], E["te"], pools["te"][2], nv, 5, f["n_way"], f["n_query"], f["episodes"], rng)
+                b, _ = episodic_eval(E["tr"], pools["tr"][2], E["te"], pools["te"][2], nv, 5, None, 0, max(5, f["episodes"] // 20), rng)
+                pr = class_prototypes(embed(ck["model"], Xtr, Str), ytr, classes); Zk = embed(ck["model"], *ds.get("b44_test")[:2])
+                Zu = np.concatenate([E["tr"], E["te"]]); _, dk, _ = proto_predict(Zk, pr, classes); _, du, _ = proto_predict(Zu, pr, classes)
+                ik, iu = mixed_sample(Zk, None, Zu, 0.3, rng)
+                rows += R(exp, name, "fewshot", s, f1_5way_k5=a, f1_all_k5=b, auroc_u30=openset_metrics(dk[ik], du[iu])["auroc"])
+            log_rows(cfg, exp, rows); print(f"[a1] seed {s} done")
+    if "a2" in which:                                                 # adaptation mechanism
+        exp = "a2"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
+        for s in seeds_of(cfg):
+            ck = get_ck(cfg, ds, "arcface", s)
+            for adapt in ("lora", "full", "last"):
+                rows, wk, summ = run_stream(cfg, ds, ck, s, mode="full", adapt=adapt); log_stream(cfg, exp, f"adapt_{adapt}", "stream", s, rows, wk, summ, store)
+            print(f"[a2] seed {s} done")
+    if "a5" in which:                                                 # active query strategy x label budget
+        exp = "a5"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
+        for s in seeds_of(cfg):
+            ck = get_ck(cfg, ds, "arcface", s)
+            for M in (25, 50, 100, 200):
+                c2 = copy.deepcopy(cfg); c2["drift"]["query_m"] = M
+                for q in ("entropy", "random"):
+                    rows, wk, summ = run_stream(c2, ds, ck, s, mode="full", query=q); log_stream(cfg, exp, f"query_{q}", f"M{M}", s, rows, wk, summ, store)
+            print(f"[a5] seed {s} done")
+    if "a6" in which:                                                 # jitter augmentation + LoRA rank sensitivity
+        exp = "a6"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
+        for s in seeds_of(cfg):
+            rng = np.random.default_rng(1300 + s); rows = []
+            res = train_backbone(cfg, (Xtr, Str, ytr), (Xva, Sva, yva), nb, "arcface", s, jitter=False)
+            for name, ck in (("jitter_on", get_ck(cfg, ds, "arcface", s)), ("jitter_off", res)):
+                pr = class_prototypes(embed(ck["model"], Xtr, Str), ytr, classes); out = {}
+                for w in (45, 46, 47):
+                    X, S, y, _ = ds.get(f"b{w}_eval"); out[f"f1_w{w}"] = macro_f1(y, proto_predict(embed(ck["model"], X, S), pr, classes)[0], list(classes))
+                X, S, y, _ = ds.get("b44_test"); Xp = X.copy(); m = (Xp[..., 1] < 0) & (Xp[..., 0] > 0)             # server-size perturbation +-10%
+                Xp[..., 0] = np.where(m, np.clip(Xp[..., 0] * (1 + 0.1 * rng.choice([-1, 1], Xp.shape[:2])), 0, 1), Xp[..., 0])
+                out["f1_server_perturbed"] = macro_f1(y, proto_predict(embed(ck["model"], Xp, S), pr, classes)[0], list(classes))
+                E = {k: embed(ck["model"], *v[:2]) for k, v in pools.items()}
+                out["f1_5way_k5"] = episodic_eval(E["tr"], pools["tr"][2], E["te"], pools["te"][2], nv, 5, f["n_way"], f["n_query"], f["episodes"], rng)[0]
+                rows += R(exp, name, "robustness", s, **out)
+            log_rows(cfg, exp, rows)
+            ck = get_ck(cfg, ds, "arcface", s)
+            for r in (2, 4, 8):
+                c2 = copy.deepcopy(cfg); c2["drift"]["lora_rank"] = r; c2["drift"]["lora_alpha"] = 2 * r
+                rr, wk, summ = run_stream(c2, ds, ck, s, mode="full"); log_stream(cfg, exp, f"lora_r{r}", "stream", s, rr, wk, summ, store)
+            print(f"[a6] seed {s} done")
+
+
+# ===================================== ERROR ANALYSIS (Phase 2, Step 11) ==============================
+def cmd_analyze(cfg, ds):
+    rd = Path(cfg["paths"]["results"]); classes = np.arange(ds.n_base); ar = get_ck(cfg, ds, "arcface", 0); rows = []
+    Xtr, Str, ytr, _ = ds.get("b44_train"); pr = class_prototypes(embed(ar["model"], Xtr, Str), ytr, classes)
+    for sp in ("b44_test", "b45_eval"):
+        X, S, y, ii = ds.get(sp); pred = proto_predict(embed(ar["model"], X, S), pr, classes)[0]
+        cm = confusion_matrix(y, pred, labels=classes); off = cm.copy(); np.fill_diagonal(off, 0)
+        top = np.dstack(np.unravel_index(np.argsort(-off.ravel())[:10], off.shape))[0]
+        rows += [dict(analysis="confusion_pair", split=sp, a=ds.man["base"][i], b=ds.man["base"][j], value=int(off[i, j])) for i, j in top]
+        np.save(rd / f"confusion_{sp}.npy", cm)
+        bins = [(0, 10), (10, 30), (30, 100), (100, 1e9)]                       # total packets in the flow (mice -> elephants)
+        for lo, hi in bins:
+            m = (ds.pkts[ii] >= lo) & (ds.pkts[ii] < hi)
+            if m.sum() >= 30: rows.append(dict(analysis="flow_length", split=sp, a=f"{int(lo)}-{int(min(hi, 1e6))} pkts", b=int(m.sum()), value=macro_f1(y[m], pred[m], list(np.unique(y[m])))))
+        base = macro_f1(y, pred, list(classes))
+        for ch, name in enumerate(("size", "direction", "iat")):               # channel occlusion (attribution proxy)
+            Xo = X.copy(); Xo[..., ch] = 0; rows.append(dict(analysis="occlusion", split=sp, a=name, b="", value=base - macro_f1(y, proto_predict(embed(ar["model"], Xo, S), pr, classes)[0], list(classes))))
+        So = S.copy(); So[:] = 0; rows.append(dict(analysis="occlusion", split=sp, a="flow_stats_branch", b="", value=base - macro_f1(y, proto_predict(embed(ar["model"], X, So), pr, classes)[0], list(classes))))
+        for lo, hi in ((0, 5), (5, 15), (15, 30)):                              # packet-position occlusion
+            Xo = X.copy(); Xo[:, lo:hi, :] = 0; rows.append(dict(analysis="position_occlusion", split=sp, a=f"packets {lo+1}-{hi}", b="", value=base - macro_f1(y, proto_predict(embed(ar["model"], Xo, S), pr, classes)[0], list(classes))))
+        rows.append(dict(analysis="reference_f1", split=sp, a="", b="", value=base))
+    pd.DataFrame(rows).to_csv(rd / "analysis.csv", index=False); print(pd.DataFrame(rows).groupby("analysis").size())
