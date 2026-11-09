@@ -35,6 +35,7 @@ def main():
         elif c == "x3": E.cmd_x3(cfg, ds)
         elif c == "x4": E.cmd_x4(cfg, ds)
         elif c == "x5": E.cmd_x5(cfg, ds)
+        elif c == "x6": E.cmd_x6(cfg, ds)
         else: raise SystemExit(f"unknown command {c}")
 
 

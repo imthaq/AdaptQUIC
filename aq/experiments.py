@@ -256,3 +256,33 @@ def cmd_x5(cfg, ds, exp="x5"):
                 rows += R(exp, "adaptquic", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], proto_predict(embed(res["model"], ds.X[j], ds.S[j]), pr, classes)[0], lab), n=len(j))
                 rows += R(exp, "rf", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], rf.predict(ds.S[j]), lab), n=len(j))
         log_rows(cfg, exp, rows); print(f"[x5] seed {s} done")
+
+
+# ===================================== X6: latency ===============================================
+def cmd_x6(cfg, ds, exp="x6"):
+    reset_results(cfg, exp); torch.set_num_threads(1); l = cfg["latency"]; classes = np.arange(ds.n_base)
+    ck = get_ck(cfg, ds, "arcface", 0); model = copy.deepcopy(ck["model"]).cpu().eval()
+    Xtr, Str, ytr, _ = ds.get("b44_train"); protos = class_prototypes(embed(ck["model"], Xtr, Str), ytr, classes); P = torch.as_tensor(protos)
+    raws = ds.raw[ds.idx("b45_eval")][: l["n_flows"] + l["warmup"]]; tau = 1e9
+    traced = torch.jit.trace(model, (torch.zeros(1, 30, 3), torch.zeros(1, 16)))
+    res = {"eager": ([], [], [], []), "jit": ([], [], [], [])}
+    for i, raw in enumerate(raws):
+        for name, net in (("eager", model), ("jit", traced)):
+            t0 = time.perf_counter_ns(); x, st = apply_scaler(raw[None], ds.sc); t1 = time.perf_counter_ns()
+            with torch.inference_mode():
+                z = net(torch.from_numpy(x), torch.from_numpy(st)); t2 = time.perf_counter_ns()
+                d = torch.cdist(z, P); lab = int(d.argmin()); ok = bool(d.min() <= tau); t3 = time.perf_counter_ns()
+            if i >= l["warmup"]:
+                for lst, v in zip(res[name], (t1 - t0, t2 - t1, t3 - t2, t3 - t0)): lst.append(v / 1e6)
+    rows = []; raw_out = {}
+    for name, (pre, emb, dec, tot) in res.items():
+        tot = np.array(tot); raw_out[name] = tot
+        rows += R(exp, name, "per_flow_b1", 0, median_ms=np.median(tot), p95_ms=np.percentile(tot, 95), p99_ms=np.percentile(tot, 99),
+                  pre_median_ms=np.median(pre), embed_median_ms=np.median(emb), decide_median_ms=np.median(dec), throughput_fps=1000 / np.mean(tot))
+    X = torch.as_tensor(ds.X[ds.idx("b45_eval")][:256]); S = torch.as_tensor(ds.S[ds.idx("b45_eval")][:256])
+    with torch.inference_mode():
+        model(X, S); t0 = time.perf_counter(); [model(X, S) for _ in range(5)]; dt = (time.perf_counter() - t0) / 5
+    rows += R(exp, "eager", "batch256", 0, throughput_fps=256 / dt)
+    rows += R(exp, "model", "size", 0, params=n_params(model), size_mb=n_params(model) * 4 / 1e6, peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    log_rows(cfg, exp, rows); np.savez(Path(cfg["paths"]["results"]) / "x6_raw.npz", **raw_out)
+    print("[x6]", {r["metric"]: round(r["value"], 3) for r in rows if r["method"] == "eager" and r["setting"] == "per_flow_b1"})
