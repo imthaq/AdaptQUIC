@@ -9,6 +9,7 @@ from sklearn.neighbors import KNeighborsClassifier
 
 from .baselines import fit_rf, fit_torch_clf, predict_torch
 from .data import apply_scaler, flow_stats
+from .drift import retrain_baseline, run_stream
 from .fewshot import (calibrate_tau, class_prototypes, episodic_eval, finetune_episode, mlp_embed, proto_predict, raw_features,
                       train_protonet_mlp)
 from .metrics import closed_metrics, macro_f1, openset_metrics
@@ -198,3 +199,60 @@ def cmd_x3(cfg, ds, exp="x3"):
                         fpr, tpr, _ = roc_curve(np.r_[np.zeros(len(ik)), np.ones(len(iu))], np.r_[a[ik], b[iu]])
                         np.savez(Path(cfg["paths"]["results"]) / f"x3_roc_{m}.npz", fpr=fpr, tpr=tpr)
         log_rows(cfg, exp, rows); print(f"[x3] seed {s} done")
+
+
+# ===================================== X4: drift ==================================================
+X4_METHODS = {
+    "adaptquic": dict(mode="full", adapt="lora", query="entropy", replay="balanced"),
+    "static": dict(mode="static"),
+    "mmd_only": dict(mode="mmd_only", adapt="lora"),
+    "adwin_only": dict(mode="adwin_only", adapt="lora"),
+    "driftguard_style": dict(mode="full", adapt="lora", query="random", replay="random", buffer_batches=1),
+}
+
+
+def log_stream(cfg, exp, method, setting, s, rows, wk, summ, store):
+    flat = [{k: v for k, v in summ.items() if not (isinstance(v, float) and np.isnan(v))}][0]
+    log_rows(cfg, exp, [dict(exp=exp, method=method, setting=setting, seed=s, metric=k, value=float(v)) for k, v in flat.items()])
+    store["batches"] += [dict(method=method, setting=setting, seed=s, **r) for r in rows]
+    store["weeks"] += [dict(method=method, setting=setting, seed=s, **r) for r in wk]
+
+
+def cmd_x4(cfg, ds, exp="x4", methods=None, seeds=None, with_retrain=True, with_inject=True):
+    reset_results(cfg, exp); store = dict(batches=[], weeks=[]); methods = methods or X4_METHODS
+    for s in (seeds if seeds is not None else seeds_of(cfg)):
+        ck = get_ck(cfg, ds, "arcface", s)
+        for name, kw in methods.items():
+            rows, wk, summ = run_stream(cfg, ds, ck, s, **kw); log_stream(cfg, exp, name, "stream", s, rows, wk, summ, store)
+            print(f"[x4] seed {s} {name}: detected={summ['detected']} delay={summ['detect_delay_flows']} far_ctrl={summ['far_control']:.2f} "
+                  f"far_stable={summ['far_stable']:.2f} F1(w45)={summ.get('f1_w45', float('nan')):.3f} labels={summ['labels_total']}")
+        if with_inject:
+            for name in ("adaptquic", "static"):
+                rows, wk, summ = run_stream(cfg, ds, ck, s, inject=True, **X4_METHODS[name]); log_stream(cfg, exp, name, "stream_injected", s, rows, wk, summ, store)
+        if with_retrain and s < cfg["drift"]["retrain_seeds"]:
+            out = retrain_baseline(cfg, ds, s); log_rows(cfg, exp, [dict(exp=exp, method="periodic_retrain", setting="stream", seed=s, metric=k, value=v) for k, v in out.items()])
+    pd.DataFrame(store["batches"]).to_csv(Path(cfg["paths"]["results"]) / f"{exp}_batches.csv", index=False)
+    pd.DataFrame(store["weeks"]).to_csv(Path(cfg["paths"]["results"]) / f"{exp}_weeks.csv", index=False)
+
+
+# ===================================== X5: QUIC version shift ======================================
+def cmd_x5(cfg, ds, exp="x5"):
+    reset_results(cfg, exp); nb = ds.n_base; classes = np.arange(nb)
+    base_mask = np.isin(ds.split, [u for u in np.unique(ds.split) if u.startswith("b")])
+    vc = pd.Series(ds.qver[base_mask]).value_counts(); main = vc.index[0]; n_other = int(vc.iloc[1:].sum())
+    print("[x5] QUIC_VERSION counts (base flows):", vc.head(6).to_dict())
+    if n_other < 300:
+        Path(cfg["paths"]["results"], "x5_skipped.txt").write_text(f"Skipped: only {n_other} non-{main} flows in the selected data."); print("[x5] skipped (too few non-main-version flows)"); return
+    tr_idx = ds.idx("b44_train"); tr_idx = tr_idx[ds.qver[tr_idx] == main]; va_idx = ds.idx("b44_val"); va_idx = va_idx[ds.qver[va_idx] == main]
+    for s in range(min(cfg["seeds"], 5)):
+        res = train_backbone(cfg, (ds.X[tr_idx], ds.S[tr_idx], ds.y[tr_idx]), (ds.X[va_idx], ds.S[va_idx], ds.y[va_idx]), nb, "arcface", s)
+        pr = class_prototypes(embed(res["model"], ds.X[tr_idx], ds.S[tr_idx]), ds.y[tr_idx], classes); rf = fit_rf(ds.S[tr_idx], ds.y[tr_idx], s); rows = []
+        for sp in ("b44_test", "b45_eval", "b46_eval", "b47_eval"):
+            ii = ds.idx(sp)
+            for grp, sel in (("main_version", ds.qver[ii] == main), ("other_versions", ds.qver[ii] != main)):
+                j = ii[sel]
+                if len(j) < 50: continue
+                lab = list(np.unique(ds.y[j]))
+                rows += R(exp, "adaptquic", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], proto_predict(embed(res["model"], ds.X[j], ds.S[j]), pr, classes)[0], lab), n=len(j))
+                rows += R(exp, "rf", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], rf.predict(ds.S[j]), lab), n=len(j))
+        log_rows(cfg, exp, rows); print(f"[x5] seed {s} done")
