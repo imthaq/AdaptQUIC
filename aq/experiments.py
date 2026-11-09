@@ -111,3 +111,46 @@ def cmd_x1(cfg, ds):
             rows += R(exp, "rf", f"temporal_w{w}", s, macro_f1=a) + R(exp, "adaptquic", f"temporal_w{w}", s, macro_f1=b)
         rows += R(exp, "rf", "gap", s, f1_gap=f_rf - np.mean(tmp_rf)) + R(exp, "adaptquic", "gap", s, f1_gap=f_aq - np.mean(tmp_aq))
         log_rows(cfg, exp, rows); print(f"[x1] seed {s}: random {f_aq:.3f} vs temporal {np.mean(tmp_aq):.3f}")
+
+
+# ===================================== X2: few-shot ===============================================
+def novel_pools(ds):
+    return dict(tr=ds.get("n44_train")[:3], te=ds.get("n44_test")[:3], w46=ds.get("n46")[:3])
+
+
+def cmd_x2(cfg, ds, exp="x2"):
+    reset_results(cfg, exp); f = cfg["fewshot"]; nv = list(ds.novel_ids); pools = novel_pools(ds); nb = ds.n_base
+    Xtr, Str, ytr, _ = ds.get("b44_train")
+    for s in seeds_of(cfg):
+        rng = np.random.default_rng(900 + s); rows = []; seed_all(s)
+        emb = {}
+        for name, loss in (("adaptquic", "arcface"), ("ce_proto", "ce"), ("triplet_proto_cdtf_stp", "triplet"), ("random_proto", "random")):
+            ck = get_ck(cfg, ds, loss, s); emb[name] = {k: embed(ck["model"], *v[:2]) for k, v in pools.items()}
+        F_tr = raw_features(Xtr, Str); emb["protonet_raw"] = {k: raw_features(*v[:2]) for k, v in pools.items()}
+        net = train_protonet_mlp(cfg, F_tr, ytr, s); emb["protonet_mlp"] = {k: mlp_embed(net, raw_features(*v[:2])) for k, v in pools.items()}
+        for name, E in emb.items():
+            for K in f["k_list"]:
+                a, b = episodic_eval(E["tr"], pools["tr"][2], E["te"], pools["te"][2], nv, K, f["n_way"], f["n_query"], f["episodes"], rng)
+                rows += R(exp, name, f"5way_k{K}", s, macro_f1=a, accuracy=b)
+                a, b = episodic_eval(E["tr"], pools["tr"][2], E["w46"], pools["w46"][2], nv, K, f["n_way"], f["n_query"], f["episodes"], rng)
+                rows += R(exp, name, f"5way_k{K}_w46", s, macro_f1=a, accuracy=b)
+                a, b = episodic_eval(E["tr"], pools["tr"][2], E["te"], pools["te"][2], nv, K, None, 0, max(5, f["episodes"] // 20), rng)
+                rows += R(exp, name, f"all_k{K}", s, macro_f1=a, accuracy=b)
+        # full fine-tuning baseline (starts from the ArcFace backbone)
+        ar = get_ck(cfg, ds, "arcface", s); Xs, Ss, ys = pools["tr"]; Xq, Sq, yq = pools["te"]
+        by_s = {c: np.where(ys == c)[0] for c in nv}; by_q = {c: np.where(yq == c)[0] for c in nv}
+        for K in f["k_list"]:
+            r1, r2 = [], []
+            for e in range(f["finetune_episodes"]):
+                cs = list(rng.choice(nv, f["n_way"], replace=False)); si = np.concatenate([rng.choice(by_s[c], min(K, len(by_s[c])), replace=False) for c in cs])
+                qi = np.concatenate([rng.choice(by_q[c], min(f["n_query"], len(by_q[c])), replace=False) for c in cs])
+                a, b = finetune_episode(cfg, ar["model"], (Xs[si], Ss[si], ys[si]), (Xq[qi], Sq[qi], yq[qi]), cs, f["finetune_steps"], s * 1000 + e)
+                r1.append(a); r2.append(b)
+            rows += R(exp, "finetune_full", f"5way_k{K}", s, macro_f1=np.mean(r1), accuracy=np.mean(r2))
+        # fully supervised upper bound: 22-way CE network trained on ALL labelled novel flows
+        cmap = {c: i for i, c in enumerate(nv)}; ytr_n = np.array([cmap[c] for c in ys]); yte_n = np.array([cmap[c] for c in yq])
+        p = np.random.default_rng(s).permutation(len(ytr_n)); k = int(0.85 * len(p))
+        up = train_backbone(cfg, (Xs[p[:k]], Ss[p[:k]], ytr_n[p[:k]]), (Xs[p[k:]], Ss[p[k:]], ytr_n[p[k:]]), len(nv), "ce", s)
+        pred = ce_logits(up, Xq, Sq).argmax(1)
+        rows += R(exp, "supervised_upper", "all_full", s, macro_f1=macro_f1(yte_n, pred, list(range(len(nv)))), accuracy=float((pred == yte_n).mean()))
+        log_rows(cfg, exp, rows); print(f"[{exp}] seed {s} done")
