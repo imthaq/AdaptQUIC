@@ -154,3 +154,47 @@ def cmd_x2(cfg, ds, exp="x2"):
         pred = ce_logits(up, Xq, Sq).argmax(1)
         rows += R(exp, "supervised_upper", "all_full", s, macro_f1=macro_f1(yte_n, pred, list(range(len(nv)))), accuracy=float((pred == yte_n).mean()))
         log_rows(cfg, exp, rows); print(f"[{exp}] seed {s} done")
+
+
+# ===================================== X3: open-set ===============================================
+def knn_dist_score(Zq, Zref, k):
+    d = torch.cdist(torch.as_tensor(Zq), torch.as_tensor(Zref)); return d.topk(k, largest=False).values.mean(1).numpy()
+
+
+def mixed_sample(Zk, yk, Zu, f, rng):
+    """Subsample so that unknown flows make up fraction f of the evaluation set."""
+    n_u = min(len(Zu), int(f / (1 - f) * len(Zk))); n_k = min(len(Zk), int(n_u * (1 - f) / f))
+    ik = rng.choice(len(Zk), n_k, replace=False); iu = rng.choice(len(Zu), n_u, replace=False); return ik, iu
+
+
+def cmd_x3(cfg, ds, exp="x3"):
+    reset_results(cfg, exp); o = cfg["openset"]; nb = ds.n_base; classes = np.arange(nb)
+    Xtr, Str, ytr, _ = ds.get("b44_train"); Xva, Sva, yva, _ = ds.get("b44_val")
+    sets = {"indist": (ds.get("b44_test")[:3], ds.get("n44_train", "n44_test")[:3]), "temporal": (ds.get("b46_eval")[:3], ds.get("n46")[:3])}
+    for s in seeds_of(cfg):
+        ar, ce = get_ck(cfg, ds, "arcface", s), get_ck(cfg, ds, "ce", s); rng = np.random.default_rng(700 + s); rows = []
+        protos = class_prototypes(embed(ar["model"], Xtr, Str), ytr, classes)
+        _, dval, _ = proto_predict(embed(ar["model"], Xva, Sva), protos, classes); tau = calibrate_tau(dval, o["tpr"])
+        ref_i = rng.choice(len(ytr), min(o["knn_ref"], len(ytr)), replace=False); Zref_ce = embed(ce["model"], Xtr[ref_i], Str[ref_i])
+        for sname, ((Xk, Sk, yk), (Xu, Su, yu)) in sets.items():
+            Zk, Zu = embed(ar["model"], Xk, Sk), embed(ar["model"], Xu, Su)
+            pk, dk, _ = proto_predict(Zk, protos, classes); pu, du, _ = proto_predict(Zu, protos, classes)
+            sc = dict(adaptquic_gate=(dk, du),
+                      msp=(1 - torch.softmax(torch.as_tensor(ce_logits(ce, Xk, Sk)), 1).max(1).values.numpy(),
+                           1 - torch.softmax(torch.as_tensor(ce_logits(ce, Xu, Su)), 1).max(1).values.numpy()),
+                      knn_dist_ce=(knn_dist_score(embed(ce["model"], Xk, Sk), Zref_ce, o["knn_k"]), knn_dist_score(embed(ce["model"], Xu, Su), Zref_ce, o["knn_k"])))
+            for f in o["fractions"]:
+                ik, iu = mixed_sample(Zk, yk, Zu, f, rng); tag = f"{sname}_u{int(f*100)}"
+                for m, (a, b) in sc.items():
+                    rows += R(exp, m, tag, s, **openset_metrics(a[ik], b[iu], o["tpr"]))
+                # gate on/off (ablation A3): open-set macro-F1 over base classes + UNKNOWN, using the val-calibrated tau
+                yt = np.r_[yk[ik], np.full(len(iu), nb)]; p_on = np.r_[np.where(dk[ik] <= tau, pk[ik], nb), np.where(du[iu] <= tau, pu[iu], nb)]
+                p_off = np.r_[pk[ik], pu[iu]]; lab = list(range(nb + 1))
+                rows += R(exp, "gate_on", tag, s, openset_f1=macro_f1(yt, p_on, lab), known_tpr=float((dk[ik] <= tau).mean()), unknown_accept=float((du[iu] <= tau).mean()))
+                rows += R(exp, "gate_off", tag, s, openset_f1=macro_f1(yt, p_off, lab), known_tpr=1.0, unknown_accept=1.0)
+                if s == 0 and f == 0.3 and sname == "indist":
+                    from sklearn.metrics import roc_curve
+                    for m, (a, b) in sc.items():
+                        fpr, tpr, _ = roc_curve(np.r_[np.zeros(len(ik)), np.ones(len(iu))], np.r_[a[ik], b[iu]])
+                        np.savez(Path(cfg["paths"]["results"]) / f"x3_roc_{m}.npz", fpr=fpr, tpr=tpr)
+        log_rows(cfg, exp, rows); print(f"[x3] seed {s} done")
