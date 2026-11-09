@@ -39,6 +39,7 @@ def main():
         elif c == "ablate": E.cmd_ablate(cfg, ds, tuple(a.which) if a.which else ("a1", "a2", "a5", "a6"))
         elif c == "analyze": E.cmd_analyze(cfg, ds)
         elif c == "stats": Rp.cmd_stats(cfg)
+        elif c == "figures": Rp.cmd_figures(cfg)
         else: raise SystemExit(f"unknown command {c}")
 
 
