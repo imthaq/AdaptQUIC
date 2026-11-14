@@ -168,19 +168,29 @@ def mixed_sample(Zk, yk, Zu, f, rng):
     ik = rng.choice(len(Zk), n_k, replace=False); iu = rng.choice(len(Zu), n_u, replace=False); return ik, iu
 
 
+def _arc_unknown(Z, P, s):
+    """FIX (round 5). Unknown-score of the ArcFace model: 1 - max softmax over s * cos(z, class vector). Larger = more likely unknown.
+    P = class prototypes (works for classes added later by few-shot) or the trained head weights."""
+    Zn = Z / np.linalg.norm(Z, axis=1, keepdims=True); Pn = P / np.linalg.norm(P, axis=1, keepdims=True)
+    lg = s * (Zn @ Pn.T); lg = lg - lg.max(1, keepdims=True); p = np.exp(lg); p /= p.sum(1, keepdims=True)
+    return 1 - p.max(1)
+
+
 def cmd_x3(cfg, ds, exp="x3"):
-    reset_results(cfg, exp); o = cfg["openset"]; nb = ds.n_base; classes = np.arange(nb)
+    reset_results(cfg, exp); reset_results(cfg, "x3b"); o = cfg["openset"]; nb = ds.n_base; classes = np.arange(nb)
     Xtr, Str, ytr, _ = ds.get("b44_train"); Xva, Sva, yva, _ = ds.get("b44_val")
     sets = {"indist": (ds.get("b44_test")[:3], ds.get("n44_train", "n44_test")[:3]), "temporal": (ds.get("b46_eval")[:3], ds.get("n46")[:3])}
     for s in seeds_of(cfg):
         ar, ce = get_ck(cfg, ds, "arcface", s), get_ck(cfg, ds, "ce", s); rng = np.random.default_rng(700 + s); rows = []
         protos = class_prototypes(embed(ar["model"], Xtr, Str), ytr, classes)
-        _, dval, _ = proto_predict(embed(ar["model"], Xva, Sva), protos, classes); tau = calibrate_tau(dval, o["tpr"])
+        s_arc = float(ar["head"].s); Wh = ar["head"].W.detach().cpu().numpy(); rows_b = []
+        Zva = embed(ar["model"], Xva, Sva); tau = calibrate_tau(_arc_unknown(Zva, protos, s_arc), o["tpr"])   # gate score is now prototype-MSP, tau at 95% TPR on validation known flows
         ref_i = rng.choice(len(ytr), min(o["knn_ref"], len(ytr)), replace=False); Zref_ce = embed(ce["model"], Xtr[ref_i], Str[ref_i])
         for sname, ((Xk, Sk, yk), (Xu, Su, yu)) in sets.items():
             Zk, Zu = embed(ar["model"], Xk, Sk), embed(ar["model"], Xu, Su)
             pk, dk, _ = proto_predict(Zk, protos, classes); pu, du, _ = proto_predict(Zu, protos, classes)
-            sc = dict(adaptquic_gate=(dk, du),
+            uk, uu = _arc_unknown(Zk, protos, s_arc), _arc_unknown(Zu, protos, s_arc); hk, hu = _arc_unknown(Zk, Wh, s_arc), _arc_unknown(Zu, Wh, s_arc)
+            sc = dict(adaptquic_gate=(uk, uu),
                       msp=(1 - torch.softmax(torch.as_tensor(ce_logits(ce, Xk, Sk)), 1).max(1).values.numpy(),
                            1 - torch.softmax(torch.as_tensor(ce_logits(ce, Xu, Su)), 1).max(1).values.numpy()),
                       knn_dist_ce=(knn_dist_score(embed(ce["model"], Xk, Sk), Zref_ce, o["knn_k"]), knn_dist_score(embed(ce["model"], Xu, Su), Zref_ce, o["knn_k"])))
@@ -189,16 +199,18 @@ def cmd_x3(cfg, ds, exp="x3"):
                 for m, (a, b) in sc.items():
                     rows += R(exp, m, tag, s, **openset_metrics(a[ik], b[iu], o["tpr"]))
                 # gate on/off (ablation A3): open-set macro-F1 over base classes + UNKNOWN, using the val-calibrated tau
-                yt = np.r_[yk[ik], np.full(len(iu), nb)]; p_on = np.r_[np.where(dk[ik] <= tau, pk[ik], nb), np.where(du[iu] <= tau, pu[iu], nb)]
+                yt = np.r_[yk[ik], np.full(len(iu), nb)]; p_on = np.r_[np.where(uk[ik] <= tau, pk[ik], nb), np.where(uu[iu] <= tau, pu[iu], nb)]
                 p_off = np.r_[pk[ik], pu[iu]]; lab = list(range(nb + 1))
-                rows += R(exp, "gate_on", tag, s, openset_f1=macro_f1(yt, p_on, lab), known_tpr=float((dk[ik] <= tau).mean()), unknown_accept=float((du[iu] <= tau).mean()))
+                rows += R(exp, "gate_on", tag, s, openset_f1=macro_f1(yt, p_on, lab), known_tpr=float((uk[ik] <= tau).mean()), unknown_accept=float((uu[iu] <= tau).mean()))
                 rows += R(exp, "gate_off", tag, s, openset_f1=macro_f1(yt, p_off, lab), known_tpr=1.0, unknown_accept=1.0)
+                for m, (a, b) in dict(gate_dist_old=(dk, du), gate_head_msp=(hk, hu), gate_proto_msp=(uk, uu)).items():   # x3b: how the gate score variants compare
+                    rows_b += R("x3b", m, tag, s, **openset_metrics(a[ik], b[iu], o["tpr"]))
                 if s == 0 and f == 0.3 and sname == "indist":
                     from sklearn.metrics import roc_curve
                     for m, (a, b) in sc.items():
                         fpr, tpr, _ = roc_curve(np.r_[np.zeros(len(ik)), np.ones(len(iu))], np.r_[a[ik], b[iu]])
                         np.savez(Path(cfg["paths"]["results"]) / f"x3_roc_{m}.npz", fpr=fpr, tpr=tpr)
-        log_rows(cfg, exp, rows); print(f"[x3] seed {s} done")
+        log_rows(cfg, exp, rows); log_rows(cfg, "x3b", rows_b); print(f"[x3] seed {s} done")
 
 
 # ===================================== X4: drift ==================================================
@@ -227,7 +239,7 @@ def cmd_x4(cfg, ds, exp="x4", methods=None, seeds=None, with_retrain=True, with_
             print(f"[x4] seed {s} {name}: detected={summ['detected']} delay={summ['detect_delay_flows']} far_ctrl={summ['far_control']:.2f} "
                   f"far_stable={summ['far_stable']:.2f} F1(w45)={summ.get('f1_w45', float('nan')):.3f} labels={summ['labels_total']}")
         if with_inject:
-            for name in ("adaptquic", "static"):
+            for name in ("adaptquic", "static", "mmd_only", "adwin_only"):   # FIX (round 4): all tiers get the positive control
                 rows, wk, summ = run_stream(cfg, ds, ck, s, inject=True, **X4_METHODS[name]); log_stream(cfg, exp, name, "stream_injected", s, rows, wk, summ, store)
         if with_retrain and s < cfg["drift"]["retrain_seeds"]:
             out = retrain_baseline(cfg, ds, s); log_rows(cfg, exp, [dict(exp=exp, method="periodic_retrain", setting="stream", seed=s, metric=k, value=v) for k, v in out.items()])
@@ -310,12 +322,12 @@ def cmd_ablate(cfg, ds, which=("a1", "a2", "a5", "a6")):
                 ik, iu = mixed_sample(Zk, None, Zu, 0.3, rng)
                 rows += R(exp, name, "fewshot", s, f1_5way_k5=a, f1_all_k5=b, auroc_u30=openset_metrics(dk[ik], du[iu])["auroc"])
             log_rows(cfg, exp, rows); print(f"[a1] seed {s} done")
-    if "a2" in which:                                                 # adaptation mechanism
+    if "a2" in which:                                                 # adaptation mechanism (FIX round 4: run on the injected-drift stream, where adaptation actually happens)
         exp = "a2"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
         for s in seeds_of(cfg):
             ck = get_ck(cfg, ds, "arcface", s)
             for adapt in ("lora", "full", "last"):
-                rows, wk, summ = run_stream(cfg, ds, ck, s, mode="full", adapt=adapt); log_stream(cfg, exp, f"adapt_{adapt}", "stream", s, rows, wk, summ, store)
+                rows, wk, summ = run_stream(cfg, ds, ck, s, mode="full", adapt=adapt, inject=True); log_stream(cfg, exp, f"adapt_{adapt}", "stream", s, rows, wk, summ, store)
             print(f"[a2] seed {s} done")
     if "a5" in which:                                                 # active query strategy x label budget
         exp = "a5"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
@@ -324,7 +336,7 @@ def cmd_ablate(cfg, ds, which=("a1", "a2", "a5", "a6")):
             for M in (25, 50, 100, 200):
                 c2 = copy.deepcopy(cfg); c2["drift"]["query_m"] = M
                 for q in ("entropy", "random"):
-                    rows, wk, summ = run_stream(c2, ds, ck, s, mode="full", query=q); log_stream(cfg, exp, f"query_{q}", f"M{M}", s, rows, wk, summ, store)
+                    rows, wk, summ = run_stream(c2, ds, ck, s, mode="full", query=q, inject=True); log_stream(cfg, exp, f"query_{q}", f"M{M}", s, rows, wk, summ, store)
             print(f"[a5] seed {s} done")
     if "a6" in which:                                                 # jitter augmentation + LoRA rank sensitivity
         exp = "a6"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
@@ -345,7 +357,7 @@ def cmd_ablate(cfg, ds, which=("a1", "a2", "a5", "a6")):
             ck = get_ck(cfg, ds, "arcface", s)
             for r in (2, 4, 8):
                 c2 = copy.deepcopy(cfg); c2["drift"]["lora_rank"] = r; c2["drift"]["lora_alpha"] = 2 * r
-                rr, wk, summ = run_stream(c2, ds, ck, s, mode="full"); log_stream(cfg, exp, f"lora_r{r}", "stream", s, rr, wk, summ, store)
+                rr, wk, summ = run_stream(c2, ds, ck, s, mode="full", inject=True); log_stream(cfg, exp, f"lora_r{r}", "stream", s, rr, wk, summ, store)
             print(f"[a6] seed {s} done")
 
 
