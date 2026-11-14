@@ -246,15 +246,20 @@ def cmd_x5(cfg, ds, exp="x5"):
     tr_idx = ds.idx("b44_train"); tr_idx = tr_idx[ds.qver[tr_idx] == main]; va_idx = ds.idx("b44_val"); va_idx = va_idx[ds.qver[va_idx] == main]
     for s in range(min(cfg["seeds"], 5)):
         res = train_backbone(cfg, (ds.X[tr_idx], ds.S[tr_idx], ds.y[tr_idx]), (ds.X[va_idx], ds.S[va_idx], ds.y[va_idx]), nb, "arcface", s)
-        pr = class_prototypes(embed(res["model"], ds.X[tr_idx], ds.S[tr_idx]), ds.y[tr_idx], classes); rf = fit_rf(ds.S[tr_idx], ds.y[tr_idx], s); rows = []
+        # FIX (round 1): only classes that actually have main-version training flows get a prototype.
+        # An empty class gives a NaN prototype, and argmin over NaN sends every flow to that class (macro-F1 = 0).
+        present = np.unique(ds.y[tr_idx])
+        pr = class_prototypes(embed(res["model"], ds.X[tr_idx], ds.S[tr_idx]), ds.y[tr_idx], present); rf = fit_rf(ds.S[tr_idx], ds.y[tr_idx], s); rows = []
+        assert not np.isnan(pr).any(), "x5: NaN prototype"
         for sp in ("b44_test", "b45_eval", "b46_eval", "b47_eval"):
             ii = ds.idx(sp)
             for grp, sel in (("main_version", ds.qver[ii] == main), ("other_versions", ds.qver[ii] != main)):
                 j = ii[sel]
+                j = j[np.isin(ds.y[j], present)]          # FIX: score only classes the model was trained on
                 if len(j) < 50: continue
                 lab = list(np.unique(ds.y[j]))
-                rows += R(exp, "adaptquic", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], proto_predict(embed(res["model"], ds.X[j], ds.S[j]), pr, classes)[0], lab), n=len(j))
-                rows += R(exp, "rf", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], rf.predict(ds.S[j]), lab), n=len(j))
+                rows += R(exp, "adaptquic", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], proto_predict(embed(res["model"], ds.X[j], ds.S[j]), pr, present)[0], lab), n=len(j), n_classes=len(lab))
+                rows += R(exp, "rf", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], rf.predict(ds.S[j]), lab), n=len(j), n_classes=len(lab))
         log_rows(cfg, exp, rows); print(f"[x5] seed {s} done")
 
 
