@@ -37,17 +37,34 @@ def mmd_perm_test(ref, batch, sigma, n_perm, rng):
 
 
 # ----------------------------------- helpers ---------------------------------------------------------
+INJ_IAT, INJ_SIZE = 5.0, 0.5   # FIX (round 3): positive-control strength (was 1.8 / 0.85, which cost the model only ~1.4 F1 points)
+
+
 def perturb_raw(raw):
     """Controlled drift for the positive-control test: slower timing, shorter server packets."""
     r = raw.copy(); v = r[..., 0] > 0
-    r[..., 2] = r[..., 2] * 1.8
-    srv = v & (r[..., 1] < 0); r[..., 0] = np.where(srv, r[..., 0] * 0.85, r[..., 0])
+    r[..., 2] = r[..., 2] * INJ_IAT
+    srv = v & (r[..., 1] < 0); r[..., 0] = np.where(srv, r[..., 0] * INJ_SIZE, r[..., 0])
     return r
 
 
 def entropy_scores(D, temp=0.1):
     lg = torch.as_tensor(-D / temp); p = torch.softmax(lg, 1)
     return (-(p * torch.log(p + 1e-12)).sum(1)).numpy()
+
+
+def mmd_calibrate(model, Xva, Sva, ref_idx, Xcal, Scal, B, d, rng):
+    """FIX (round 2). Reference set = W44 validation flows `ref_idx` (embedded with the CURRENT model).
+    Alarm threshold = largest MMD^2 seen on clean, time-ordered W44 blocks (`Xcal`, held out from the control batches),
+    so the threshold already contains the normal within-week variation of a block of consecutive flows.
+    Returns (ref, sigma, tau)."""
+    zv = embed(model, Xva, Sva); ref = zv[ref_idx]; sigma = median_sigma(ref, rng)
+    zc = embed(model, Xcal, Scal) if len(Xcal) else np.zeros((0, ref.shape[1]), dtype=ref.dtype)
+    if len(zc) < 40: return ref, sigma, float("inf")
+    blk = min(B, len(zc)); m = min(blk, d["ref_size"]); stats = []
+    for i in range(0, len(zc) - blk + 1, blk):
+        stats.append(mmd_perm_test(ref, zc[i:i + blk][rng.choice(blk, m, replace=False)], sigma, 20, rng)[0])
+    return ref, sigma, float(max(stats)) * float(d.get("mmd_margin", 1.0))
 
 
 def evaluate(model, protos, classes, X, S, y):
@@ -100,20 +117,30 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
     if replay == "random": rp = rng.choice(len(ytr), len(rp), replace=False)
     Xr, Sr, yr = Xtr[rp], Str[rp], ytr[rp]
     zva = embed(model, Xva, Sva); pva, _, _ = proto_predict(zva, protos, classes)
-    ref = zva[rng.choice(len(zva), min(d["ref_size"], len(zva)), replace=False)]; sigma = median_sigma(ref, rng)
+    ref_idx = rng.choice(len(zva), min(d["ref_size"], len(zva)), replace=False)
+    ref = zva[ref_idx]; sigma = median_sigma(ref, rng); tau = float("inf")   # tau is calibrated below, once the stream phases exist
     adwin = make_adwin(d["adwin_delta"], float((pva != yva).mean()), rng)
     f1_before = evaluate(model, protos, classes, Xte, Ste, yte)
 
     # stream definition: control (held-out W44) then W45, W46, W47 stream pools in time order
     phases = []
-    Xc, Sc, yc, _ = ds.get("b44_test", order_time=True); nc = d["control_batches"] * B
-    phases.append(("w44_control", Xc[:nc], Sc[:nc], yc[:nc]))
+    Xc, Sc, yc, _ = ds.get("b44_test", order_time=True)
+    # FIX (round 3): split the time-ordered W44 test set into blocks of B flows and INTERLEAVE them:
+    # even blocks = control batches, odd blocks = threshold calibration. Both then cover the whole week equally.
+    nbk = len(yc) // B
+    ev = list(range(0, nbk, 2))[: d["control_batches"]]; od = list(range(1, nbk, 2))
+    blk_idx = lambda ks: np.concatenate([np.arange(k * B, (k + 1) * B) for k in ks]) if ks else np.zeros(0, dtype=int)
+    ci, oi = blk_idx(ev), blk_idx(od)
+    phases.append(("w44_control", Xc[ci], Sc[ci], yc[ci]))
     for w in cfg["data"]["weeks"][1:]:
         Xs, Ss, ys, ii = ds.get(f"b{w}_stream", order_time=True); n = d["max_stream_batches_per_week"] * B
         if inject and w == 46:
             Xs, Ss = apply_scaler(perturb_raw(ds.raw[ii]), ds.sc)
         phases.append((f"w{w}", Xs[:n], Ss[:n], ys[:n]))
 
+    Xcal, Scal = Xc[oi], Sc[oi]   # odd W44 test blocks: clean, time-ordered, same temporal density as stream batches, disjoint from the control batches
+    if mode in ("full", "mmd_only"):
+        ref, sigma, tau = mmd_calibrate(model, Xva, Sva, ref_idx, Xcal, Scal, B, d, rng)
     rows, week_rows, buf, labels_cum, flows_cum = [], [], [], 0, 0
     week_rows.append(dict(phase="start", f1_w44_test=f1_before, f1_week_eval=np.nan))
     for ph, Xp, Sp, yp in phases:
@@ -126,8 +153,8 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
             buf.append((Xb, Sb, yb, D)); buf = buf[-buffer_batches:]
             confirmed = False
             if mode in ("full", "mmd_only"):
-                stat, p = mmd_perm_test(ref, z[rng.choice(B, min(B, d["ref_size"]), replace=False)], sigma, d["n_perm"], rng)
-                row.update(mmd=stat, p=p, mmd_alarm=int(p < d["alpha"]))
+                stat = mmd_perm_test(ref, z[rng.choice(B, min(B, d["ref_size"]), replace=False)], sigma, 20, rng)[0]
+                row.update(mmd=stat, p=np.nan, mmd_tau=tau, mmd_alarm=int(stat > tau))
             if mode == "mmd_only": confirmed = bool(row["mmd_alarm"])
             if (mode == "full" and row["mmd_alarm"]) or mode == "adwin_only":
                 a_idx = rng.choice(B, min(d["audit"], B), replace=False); row["labels_audit"] = len(a_idx); labels_cum += len(a_idx)
@@ -147,22 +174,31 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
                 Za = embed(model, np.concatenate([Xr, Xc_[qi]]), np.concatenate([Sr, Sc_[qi]])); ya = np.concatenate([yr, yc_[qi]])
                 protos = class_prototypes(Za, ya, classes)
                 zb = embed(model, Xb, Sb); pb, _, _ = proto_predict(zb, protos, classes)
-                ref = zb[rng.choice(B, min(d["ref_size"], B), replace=False)]; sigma = median_sigma(ref, rng)
+                if mode in ("full", "mmd_only"):   # FIX (round 2): same W44 reference and clean blocks, re-embedded with the adapted model
+                    ref, sigma, tau = mmd_calibrate(model, Xva, Sva, ref_idx, Xcal, Scal, B, d, rng)
                 adwin = make_adwin(d["adwin_delta"], float((pb != yb).mean()), rng); row["updated"] = 1
             rows.append(row)
         if ph != "w44_control":
-            w = int(ph[1:]); Xe, Se, ye, _ = ds.get(f"b{w}_eval")
+            w = int(ph[1:]); Xe, Se, ye, ie = ds.get(f"b{w}_eval")
+            if inject and w == 46:   # FIX (round 1): evaluate W46 on the same perturbed distribution that was streamed
+                Xe, Se = apply_scaler(perturb_raw(ds.raw[ie]), ds.sc)
             week_rows.append(dict(phase=ph, f1_w44_test=evaluate(model, protos, classes, Xte, Ste, yte),
                                   f1_week_eval=evaluate(model, protos, classes, Xe, Se, ye), labels_cum=labels_cum))
     lg = [r for r in rows]
     onset = [r for r in lg if r["phase"] == "w45" and r["confirmed"]]
-    ctrl = [r for r in lg if r["phase"] == "w44_control"]; stable = [r for r in lg if r["phase"] in ("w46", "w47")]
+    ctrl = [r for r in lg if r["phase"] == "w44_control"]
+    # FIX (round 1): in the injected run W46 is the positive control, so only W47 counts as "stable"
+    stable = [r for r in lg if r["phase"] in (("w47",) if inject else ("w46", "w47"))]
+    on46 = [r for r in lg if r["phase"] == "w46" and r["confirmed"]]
     flows_stable = max(1, len(stable) * B)
     summary = dict(detect_delay_flows=(onset[0]["batch"] + 1) * B if onset else np.nan, detected=int(bool(onset)),
                    far_control=float(np.mean([r["confirmed"] for r in ctrl])) if ctrl else np.nan,
                    far_stable=float(np.mean([r["confirmed"] for r in stable])) if stable else np.nan,
                    far_per_10k=float(sum(r["confirmed"] for r in ctrl + stable) / max(1, (len(ctrl) + len(stable)) * B) * 1e4),
                    n_updates=int(sum(r["updated"] for r in lg)), labels_total=labels_cum,
+                   labels_audit=int(sum(r["labels_audit"] for r in lg)), labels_query=int(sum(r["labels_query"] for r in lg)),
+                   mmd_alarm_rate_control=float(np.mean([r["mmd_alarm"] for r in ctrl])) if (ctrl and mode in ("full", "mmd_only")) else np.nan,
+                   w46_detected=int(bool(on46)), w46_delay_flows=(on46[0]["batch"] + 1) * B if on46 else np.nan,
                    f1_w44_after=week_rows[-1]["f1_w44_test"], f1_w44_before=f1_before,
                    bwt=week_rows[-1]["f1_w44_test"] - f1_before,
                    **{f"f1_{r['phase']}": r["f1_week_eval"] for r in week_rows if r["phase"] != "start"})
