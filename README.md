@@ -3,27 +3,10 @@ Adaptive protocol learning for QUIC: ArcFace 1D-ResNet backbone + prototypical f
 Data: CESNET-QUIC22 (weeks 44-47) through `cesnet-datazoo`.
 
 ## Environment
-Python 3.13.16
-cesnet-datazoo                        0.2.0
-cesnet-models                         0.4.1
-numpy                                 2.4.6
-pandas                                2.2.3
-pandas-datareader                     0.11.1
-pandas-gbq                            0.30.0
-pandas-stubs                          2.2.3.250527
-river                                 0.26.1
-scikit-image                          0.25.2
-scikit-learn                          1.6.1
-torch                                 2.14.1+cu130
-torchao                               0.10.0
-torchaudio                            2.11.0+cu130
-torchcodec                            0.17.0+cu130
-torchdata                             0.11.0
-torchsummary                          1.5.1
-torchtune                             0.6.1
-torchvision                           0.29.1+cu130
-Tesla T4
-
+- **Python:** 3.13.16
+- **GPU:** Tesla T4
+- **CPU:** Intel(R) Xeon(R) CPU @ 2.00GHz
+- **Packages:** `cesnet-datazoo==0.2.0`, `matplotlib==3.10.0`, `numpy==2.4.6`, `pandas==2.2.3`, `PyYAML==6.0.3`, `river==0.27.0`, `scikit-learn==1.6.1`, `scipy==1.16.3`, `tabulate==0.9.0`, `torch==2.14.1`
 
 ## Reproduce
 ```bash
@@ -39,8 +22,6 @@ Smoke test of the whole pipeline on synthetic data (minutes, CPU): `python -m aq
 Seeds are 0..9 (`seeds` in `config.yaml`); all settings live in `config.yaml`. Every number in the report comes from `results/*.csv` (`results/tables.md` is generated).
 
 ## 1. Scope decisions and "Changes from Phase 2" (required by Phase 3 item 1)
-
-Copy this table into the report. Add your instructor's feedback in the last row; I could not see it.
 
 | # | Phase 2 plan | What Phase 3 implements | Reason |
 |---|---|---|---|
@@ -59,6 +40,5 @@ Copy this table into the report. Add your instructor's feedback in the last row;
 | 13 | X7/X8 | Not run | Need Stage C / hardware |
 | 14 | Dataset | Random per-class **subsample** of the XS size (caps in `config.yaml`) | Compute/time |
 | 15 | Periodic-retrain baseline | Run for `retrain_seeds` (=3) seeds only | Cost |
-| 16 | *Instructor feedback from class* | — | — |
 
 ---
