@@ -1,15 +1,16 @@
 """Experiments X1-X6, ablations A1-A6 and error analysis. Every function appends long-format rows to results/<exp>.csv."""
-import copy, time, resource
+import copy, platform, time, resource
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.neighbors import KNeighborsClassifier
 
 from .baselines import fit_rf, fit_torch_clf, predict_torch
 from .data import apply_scaler, flow_stats
-from .drift import retrain_baseline, run_stream
+from .drift import median_sigma, mmd_perm_test, retrain_baseline, run_stream
 from .fewshot import (calibrate_tau, class_prototypes, episodic_eval, finetune_episode, mlp_embed, proto_predict, raw_features,
                       train_protonet_mlp)
 from .metrics import closed_metrics, macro_f1, openset_metrics
@@ -63,7 +64,9 @@ def cmd_baselines(cfg, ds):
     tests = {n: ds.get(n)[:3] for n in ("b44_test", "b45_eval", "b46_eval", "b47_eval")}
     perclass = []
     for s in seeds_of(cfg):
-        rf = fit_rf(Str, ytr, s); mlp = fit_torch_clf("mlp", raw_features(Xtr, Str), ytr, raw_features(Xva, Sva), yva, nb, s)
+        rf = fit_rf(Str, ytr, s); rf_raw = fit_rf(raw_features(Xtr, Str), ytr, s)
+        hgb = HistGradientBoostingClassifier(max_iter=100, early_stopping=True, random_state=s).fit(raw_features(Xtr, Str), ytr)
+        mlp = fit_torch_clf("mlp", raw_features(Xtr, Str), ytr, raw_features(Xva, Sva), yva, nb, s)
         cnn = fit_torch_clf("cnn", Str, ytr, Sva, yva, nb, s)
         ce, ar = get_ck(cfg, ds, "ce", s), get_ck(cfg, ds, "arcface", s)
         Ztr = embed(ar["model"], Xtr, Str); protos = class_prototypes(Ztr, ytr, classes)
@@ -72,8 +75,8 @@ def cmd_baselines(cfg, ds):
         rows = []
         for name, (X, S, y) in tests.items():
             Z = embed(ar["model"], X, S)
-            preds = {"rf": rf.predict(S), "mlp": predict_torch(mlp, raw_features(X, S)), "cnn1d_e9": predict_torch(cnn, S),
-                     "resnet_ce": ce_logits(ce, X, S).argmax(1), "arcface_knn_e2": knn.predict(Z),
+            preds = {"rf": rf.predict(S), "rf_raw": rf_raw.predict(raw_features(X, S)), "hgb": hgb.predict(raw_features(X, S)), "mlp": predict_torch(mlp, raw_features(X, S)), "cnn1d_e9": predict_torch(cnn, S),
+                     "resnet_ce": ce_logits(ce, X, S).argmax(1), "arcface_knn": knn.predict(Z),
                      "adaptquic_proto": proto_predict(Z, protos, classes)[0]}
             for m, p in preds.items():
                 rows += R(exp, m, name, s, **closed_metrics(y, p))
@@ -125,7 +128,7 @@ def cmd_x2(cfg, ds, exp="x2"):
     for s in seeds_of(cfg):
         rng = np.random.default_rng(900 + s); rows = []; seed_all(s)
         emb = {}
-        for name, loss in (("adaptquic", "arcface"), ("ce_proto", "ce"), ("triplet_proto_cdtf_stp", "triplet"), ("random_proto", "random")):
+        for name, loss in (("adaptquic", "arcface"), ("ce_proto", "ce"), ("triplet_proto", "triplet"), ("random_proto", "random")):
             ck = get_ck(cfg, ds, loss, s); emb[name] = {k: embed(ck["model"], *v[:2]) for k, v in pools.items()}
         F_tr = raw_features(Xtr, Str); emb["protonet_raw"] = {k: raw_features(*v[:2]) for k, v in pools.items()}
         net = train_protonet_mlp(cfg, F_tr, ytr, s); emb["protonet_mlp"] = {k: mlp_embed(net, raw_features(*v[:2])) for k, v in pools.items()}
@@ -169,7 +172,7 @@ def mixed_sample(Zk, yk, Zu, f, rng):
 
 
 def _arc_unknown(Z, P, s):
-    """FIX (round 5). Unknown-score of the ArcFace model: 1 - max softmax over s * cos(z, class vector). Larger = more likely unknown.
+    """Unknown-score of the ArcFace model: 1 - max softmax over s * cos(z, class vector). Larger = more likely unknown.
     P = class prototypes (works for classes added later by few-shot) or the trained head weights."""
     Zn = Z / np.linalg.norm(Z, axis=1, keepdims=True); Pn = P / np.linalg.norm(P, axis=1, keepdims=True)
     lg = s * (Zn @ Pn.T); lg = lg - lg.max(1, keepdims=True); p = np.exp(lg); p /= p.sum(1, keepdims=True)
@@ -219,7 +222,7 @@ X4_METHODS = {
     "static": dict(mode="static"),
     "mmd_only": dict(mode="mmd_only", adapt="lora"),
     "adwin_only": dict(mode="adwin_only", adapt="lora"),
-    "driftguard_style": dict(mode="full", adapt="lora", query="random", replay="random", buffer_batches=1),
+    "random_query_replay": dict(mode="full", adapt="lora", query="random", replay="random", buffer_batches=1),
 }
 
 
@@ -239,7 +242,7 @@ def cmd_x4(cfg, ds, exp="x4", methods=None, seeds=None, with_retrain=True, with_
             print(f"[x4] seed {s} {name}: detected={summ['detected']} delay={summ['detect_delay_flows']} far_ctrl={summ['far_control']:.2f} "
                   f"far_stable={summ['far_stable']:.2f} F1(w45)={summ.get('f1_w45', float('nan')):.3f} labels={summ['labels_total']}")
         if with_inject:
-            for name in ("adaptquic", "static", "mmd_only", "adwin_only"):   # FIX (round 4): all tiers get the positive control
+            for name in ("adaptquic", "static", "mmd_only", "adwin_only"):   # every detector tier gets the positive control
                 rows, wk, summ = run_stream(cfg, ds, ck, s, inject=True, **X4_METHODS[name]); log_stream(cfg, exp, name, "stream_injected", s, rows, wk, summ, store)
         if with_retrain and s < cfg["drift"]["retrain_seeds"]:
             out = retrain_baseline(cfg, ds, s); log_rows(cfg, exp, [dict(exp=exp, method="periodic_retrain", setting="stream", seed=s, metric=k, value=v) for k, v in out.items()])
@@ -256,20 +259,20 @@ def cmd_x5(cfg, ds, exp="x5"):
     if n_other < 300:
         Path(cfg["paths"]["results"], "x5_skipped.txt").write_text(f"Skipped: only {n_other} non-{main} flows in the selected data."); print("[x5] skipped (too few non-main-version flows)"); return
     tr_idx = ds.idx("b44_train"); tr_idx = tr_idx[ds.qver[tr_idx] == main]; va_idx = ds.idx("b44_val"); va_idx = va_idx[ds.qver[va_idx] == main]
-    for s in range(min(cfg["seeds"], 5)):
+    for s in range(cfg["seeds"]):
         res = train_backbone(cfg, (ds.X[tr_idx], ds.S[tr_idx], ds.y[tr_idx]), (ds.X[va_idx], ds.S[va_idx], ds.y[va_idx]), nb, "arcface", s)
-        # FIX (round 1): only classes that actually have main-version training flows get a prototype.
-        # An empty class gives a NaN prototype, and argmin over NaN sends every flow to that class (macro-F1 = 0).
+        # Only classes that have main-version training flows get a prototype: an empty class would give a NaN prototype.
         present = np.unique(ds.y[tr_idx])
         pr = class_prototypes(embed(res["model"], ds.X[tr_idx], ds.S[tr_idx]), ds.y[tr_idx], present); rf = fit_rf(ds.S[tr_idx], ds.y[tr_idx], s); rows = []
         assert not np.isnan(pr).any(), "x5: NaN prototype"
         for sp in ("b44_test", "b45_eval", "b46_eval", "b47_eval"):
             ii = ds.idx(sp)
-            for grp, sel in (("main_version", ds.qver[ii] == main), ("other_versions", ds.qver[ii] != main)):
-                j = ii[sel]
-                j = j[np.isin(ds.y[j], present)]          # FIX: score only classes the model was trained on
+            # both groups are scored on the SAME classes: those that have other-version flows in this split and main-version training flows
+            jo = ii[(ds.qver[ii] != main) & np.isin(ds.y[ii], present)]; cls = np.unique(ds.y[jo])
+            jm = ii[(ds.qver[ii] == main) & np.isin(ds.y[ii], cls)]
+            for grp, j in (("main_version", jm), ("other_versions", jo)):
                 if len(j) < 50: continue
-                lab = list(np.unique(ds.y[j]))
+                lab = list(cls)
                 rows += R(exp, "adaptquic", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], proto_predict(embed(res["model"], ds.X[j], ds.S[j]), pr, present)[0], lab), n=len(j), n_classes=len(lab))
                 rows += R(exp, "rf", f"{sp}|{grp}", s, macro_f1=macro_f1(ds.y[j], rf.predict(ds.S[j]), lab), n=len(j), n_classes=len(lab))
         log_rows(cfg, exp, rows); print(f"[x5] seed {s} done")
@@ -278,6 +281,9 @@ def cmd_x5(cfg, ds, exp="x5"):
 # ===================================== X6: latency ===============================================
 def cmd_x6(cfg, ds, exp="x6"):
     reset_results(cfg, exp); torch.set_num_threads(1); l = cfg["latency"]; classes = np.arange(ds.n_base)
+    try: cpu = [ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo") if ln.startswith("model name")][0]
+    except Exception: cpu = platform.processor() or "unknown"
+    Path(cfg["paths"]["results"], "x6_env.txt").write_text(f"{platform.platform()}\nCPU: {cpu}\ntorch {torch.__version__}, threads=1\n")
     ck = get_ck(cfg, ds, "arcface", 0); model = copy.deepcopy(ck["model"]).cpu().eval()
     Xtr, Str, ytr, _ = ds.get("b44_train"); protos = class_prototypes(embed(ck["model"], Xtr, Str), ytr, classes); P = torch.as_tensor(protos)
     raws = ds.raw[ds.idx("b45_eval")][: l["n_flows"] + l["warmup"]]; tau = 1e9
@@ -300,7 +306,11 @@ def cmd_x6(cfg, ds, exp="x6"):
     with torch.inference_mode():
         model(X, S); t0 = time.perf_counter(); [model(X, S) for _ in range(5)]; dt = (time.perf_counter() - t0) / 5
     rows += R(exp, "eager", "batch256", 0, throughput_fps=256 / dt)
-    rows += R(exp, "model", "size", 0, params=n_params(model), size_mb=n_params(model) * 4 / 1e6, peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    # cost of the drift monitor, amortised per flow (one MMD check per 500-flow batch)
+    zb = embed(ck["model"], *ds.get("b45_stream")[:2])[:500]; zr = embed(ck["model"], *ds.get("b44_val")[:2])[:600]
+    sg = median_sigma(zr, np.random.default_rng(0)); t0 = time.perf_counter(); mmd_perm_test(zr, zb, sg, 20, np.random.default_rng(0)); dm = time.perf_counter() - t0
+    rows += R(exp, "monitor", "per_flow_amortised", 0, ms=dm / len(zb) * 1e3)
+    rows += R(exp, "model", "size", 0, params=n_params(model), size_mb=n_params(model) * 4 / 1e6, process_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
     log_rows(cfg, exp, rows); np.savez(Path(cfg["paths"]["results"]) / "x6_raw.npz", **raw_out)
     print("[x6]", {r["metric"]: round(r["value"], 3) for r in rows if r["method"] == "eager" and r["setting"] == "per_flow_b1"})
 
@@ -320,9 +330,11 @@ def cmd_ablate(cfg, ds, which=("a1", "a2", "a5", "a6")):
                 pr = class_prototypes(embed(ck["model"], Xtr, Str), ytr, classes); Zk = embed(ck["model"], *ds.get("b44_test")[:2])
                 Zu = np.concatenate([E["tr"], E["te"]]); _, dk, _ = proto_predict(Zk, pr, classes); _, du, _ = proto_predict(Zu, pr, classes)
                 ik, iu = mixed_sample(Zk, None, Zu, 0.3, rng)
-                rows += R(exp, name, "fewshot", s, f1_5way_k5=a, f1_all_k5=b, auroc_u30=openset_metrics(dk[ik], du[iu])["auroc"])
+                uk, uu = _arc_unknown(Zk, pr, cfg["train"]["arcface_s"]), _arc_unknown(Zu, pr, cfg["train"]["arcface_s"])
+                rows += R(exp, name, "fewshot", s, f1_5way_k5=a, f1_all_k5=b, auroc_u30_dist=openset_metrics(dk[ik], du[iu])["auroc"],
+                          auroc_u30_protomsp=openset_metrics(uk[ik], uu[iu])["auroc"])
             log_rows(cfg, exp, rows); print(f"[a1] seed {s} done")
-    if "a2" in which:                                                 # adaptation mechanism (FIX round 4: run on the injected-drift stream, where adaptation actually happens)
+    if "a2" in which:                                                 # adaptation mechanism (run on the injected-drift stream: the natural stream triggers no updates)
         exp = "a2"; reset_results(cfg, exp); store = dict(batches=[], weeks=[])
         for s in seeds_of(cfg):
             ck = get_ck(cfg, ds, "arcface", s)
