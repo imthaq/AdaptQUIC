@@ -37,7 +37,7 @@ def mmd_perm_test(ref, batch, sigma, n_perm, rng):
 
 
 # ----------------------------------- helpers ---------------------------------------------------------
-INJ_IAT, INJ_SIZE = 5.0, 0.5   # FIX (round 3): positive-control strength (was 1.8 / 0.85, which cost the model only ~1.4 F1 points)
+INJ_IAT, INJ_SIZE = 5.0, 0.5   # positive-control strength: strong enough to cost a static model about 30 F1 points (an earlier 1.8 / 0.85 cost ~1.4)
 
 
 def perturb_raw(raw):
@@ -54,7 +54,7 @@ def entropy_scores(D, temp=0.1):
 
 
 def mmd_calibrate(model, Xva, Sva, ref_idx, Xcal, Scal, B, d, rng):
-    """FIX (round 2). Reference set = W44 validation flows `ref_idx` (embedded with the CURRENT model).
+    """Reference set = W44 validation flows `ref_idx` (embedded with the CURRENT model).
     Alarm threshold = largest MMD^2 seen on clean, time-ordered W44 blocks (`Xcal`, held out from the control batches),
     so the threshold already contains the normal within-week variation of a block of consecutive flows.
     Returns (ref, sigma, tau)."""
@@ -125,7 +125,7 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
     # stream definition: control (held-out W44) then W45, W46, W47 stream pools in time order
     phases = []
     Xc, Sc, yc, _ = ds.get("b44_test", order_time=True)
-    # FIX (round 3): split the time-ordered W44 test set into blocks of B flows and INTERLEAVE them:
+    # Split the time-ordered W44 test set into blocks of B flows and interleave them:
     # even blocks = control batches, odd blocks = threshold calibration. Both then cover the whole week equally.
     nbk = len(yc) // B
     ev = list(range(0, nbk, 2))[: d["control_batches"]]; od = list(range(1, nbk, 2))
@@ -174,20 +174,20 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
                 Za = embed(model, np.concatenate([Xr, Xc_[qi]]), np.concatenate([Sr, Sc_[qi]])); ya = np.concatenate([yr, yc_[qi]])
                 protos = class_prototypes(Za, ya, classes)
                 zb = embed(model, Xb, Sb); pb, _, _ = proto_predict(zb, protos, classes)
-                if mode in ("full", "mmd_only"):   # FIX (round 2): same W44 reference and clean blocks, re-embedded with the adapted model
+                if mode in ("full", "mmd_only"):   # same W44 reference and clean blocks, re-embedded with the adapted model
                     ref, sigma, tau = mmd_calibrate(model, Xva, Sva, ref_idx, Xcal, Scal, B, d, rng)
                 adwin = make_adwin(d["adwin_delta"], float((pb != yb).mean()), rng); row["updated"] = 1
             rows.append(row)
         if ph != "w44_control":
             w = int(ph[1:]); Xe, Se, ye, ie = ds.get(f"b{w}_eval")
-            if inject and w == 46:   # FIX (round 1): evaluate W46 on the same perturbed distribution that was streamed
+            if inject and w == 46:   # evaluate W46 on the same perturbed distribution that was streamed
                 Xe, Se = apply_scaler(perturb_raw(ds.raw[ie]), ds.sc)
             week_rows.append(dict(phase=ph, f1_w44_test=evaluate(model, protos, classes, Xte, Ste, yte),
                                   f1_week_eval=evaluate(model, protos, classes, Xe, Se, ye), labels_cum=labels_cum))
     lg = [r for r in rows]
     onset = [r for r in lg if r["phase"] == "w45" and r["confirmed"]]
     ctrl = [r for r in lg if r["phase"] == "w44_control"]
-    # FIX (round 1): in the injected run W46 is the positive control, so only W47 counts as "stable"
+    # in the injected run W46 is the positive control, so only W47 counts as "stable"
     stable = [r for r in lg if r["phase"] in (("w47",) if inject else ("w46", "w47"))]
     on46 = [r for r in lg if r["phase"] == "w46" and r["confirmed"]]
     flows_stable = max(1, len(stable) * B)
@@ -206,11 +206,16 @@ def run_stream(cfg, ds, ck, seed, mode="full", adapt="lora", query="entropy", re
 
 
 def retrain_baseline(cfg, ds, seed):
-    """Periodic full retraining from scratch on each week's (fully labelled) stream pool; evaluated on that week's eval set."""
+    """Periodic full retraining from scratch on W44 plus the newly labelled week (what an operator would do);
+    evaluated on that week's eval set. An upper-bound reference that uses every label of the new week."""
     out = {}; classes = np.arange(ds.n_base)
+    X0, S0, y0, _ = ds.get("b44_train")
     for w in cfg["data"]["weeks"][1:]:
-        X, S, y, _ = ds.get(f"b{w}_stream"); rng = np.random.default_rng(seed); p = rng.permutation(len(y)); k = int(0.85 * len(y))
+        Xw, Sw, yw, _ = ds.get(f"b{w}_stream")
+        X, S, y = np.concatenate([X0, Xw]), np.concatenate([S0, Sw]), np.concatenate([y0, yw])
+        rng = np.random.default_rng(seed); p = rng.permutation(len(y)); k = int(0.85 * len(y))
         res = train_backbone(cfg, (X[p[:k]], S[p[:k]], y[p[:k]]), (X[p[k:]], S[p[k:]], y[p[k:]]), ds.n_base, "arcface", seed)
         protos = class_prototypes(embed(res["model"], X, S), y, classes)
-        Xe, Se, ye, _ = ds.get(f"b{w}_eval"); out[f"f1_w{w}"] = evaluate(res["model"], protos, classes, Xe, Se, ye); out["labels_total"] = out.get("labels_total", 0) + len(y)
+        Xe, Se, ye, _ = ds.get(f"b{w}_eval"); out[f"f1_w{w}"] = evaluate(res["model"], protos, classes, Xe, Se, ye)
+        out["labels_total"] = out.get("labels_total", 0) + len(yw)   # only the new week's labels are new cost
     return out
