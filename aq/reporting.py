@@ -10,8 +10,8 @@ from .stats import compare, holm
 
 plt.rcParams.update({"figure.dpi": 130, "font.size": 9, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False, "axes.spines.right": False})
 COL = {"adaptquic": "#1b6ca8", "static": "#999999", "rf": "#c0504d", "ce_proto": "#e6a23c", "random_proto": "#bbbbbb", "protonet_raw": "#8e6bbf",
-       "protonet_mlp": "#5aa469", "finetune_full": "#d1495b", "triplet_proto_cdtf_stp": "#00798c", "supervised_upper": "#000000",
-       "adaptquic_gate": "#1b6ca8", "msp": "#e6a23c", "knn_dist_ce": "#5aa469", "mmd_only": "#8e6bbf", "adwin_only": "#c0504d", "driftguard_style": "#d1495b"}
+       "protonet_mlp": "#5aa469", "finetune_full": "#d1495b", "triplet_proto": "#00798c", "supervised_upper": "#000000",
+       "adaptquic_gate": "#1b6ca8", "msp": "#e6a23c", "knn_dist_ce": "#5aa469", "mmd_only": "#8e6bbf", "adwin_only": "#c0504d", "random_query_replay": "#d1495b"}
 
 
 def rd(cfg, name):
@@ -38,23 +38,26 @@ def cmd_stats(cfg):
             try:
                 if ((df.setting == setting) & (df.metric == metric) & (df.method == a)).any(): res.append(compare(df, exp, setting, metric, a, b))
             except Exception as e: print("skip", exp, setting, a, b, e)
+        dropped = [r for r in res if r.get("test") == "n/a"]; res = [r for r in res if r.get("test") != "n/a"]   # identical methods carry no information
+        if dropped: print(f"[stats] {exp}: dropped {len(dropped)} comparison(s) with identical results")
         if res:
             p = holm([r["p"] for r in res])
             for r, pa in zip(res, p): r["p_holm"] = pa; r["significant_holm"] = bool(pa < 0.05) if not np.isnan(pa) else False
             out.extend(res)
     ks = cfg["fewshot"]["k_list"]
     add("x1", [("gap", "f1_gap", m, None) for m in ("rf", "adaptquic")])
-    add("x2", [(f"5way_k{k}", "macro_f1", "adaptquic", b) for k in ks for b in ("protonet_raw", "protonet_mlp", "ce_proto", "triplet_proto_cdtf_stp", "finetune_full")] +
-              [(f"all_k{k}", "macro_f1", "adaptquic", b) for k in ks for b in ("protonet_raw", "ce_proto", "triplet_proto_cdtf_stp")])
+    add("x2", [(f"5way_k{k}", "macro_f1", "adaptquic", b) for k in ks for b in ("protonet_raw", "protonet_mlp", "ce_proto", "triplet_proto", "finetune_full")] +
+              [(f"5way_k{k}_w46", "macro_f1", "adaptquic", b) for k in ks for b in ("protonet_mlp", "ce_proto", "triplet_proto")] +
+              [(f"all_k{k}", "macro_f1", "adaptquic", b) for k in ks for b in ("protonet_raw", "ce_proto", "triplet_proto")])
     add("x3", [(f"{s}_u{int(f*100)}", "auroc", "adaptquic_gate", b) for s in ("indist", "temporal") for f in cfg["openset"]["fractions"] for b in ("msp", "knn_dist_ce")] +
               [(f"{s}_u{int(f*100)}", "fpr95", "adaptquic_gate", b) for s in ("indist", "temporal") for f in cfg["openset"]["fractions"] for b in ("msp", "knn_dist_ce")])
     add("x4", [("stream", m, "adaptquic", b) for m in ("f1_w45", "f1_w46", "f1_w47", "f1_w44_after", "labels_total", "far_stable", "far_control", "detect_delay_flows")
-               for b in ("static", "mmd_only", "adwin_only", "driftguard_style")] + [("stream_injected", "f1_w46", "adaptquic", "static")])
-    add("a1", [("fewshot", m, "arcface", b) for m in ("f1_5way_k5", "f1_all_k5", "auroc_u30") for b in ("cross_entropy", "triplet", "random_init")])
-    add("a2", [("stream", m, "adapt_lora", b) for m in ("f1_w45", "f1_w46", "f1_w47", "bwt") for b in ("adapt_full", "adapt_last")])
-    add("a5", [(f"M{M}", m, "query_entropy", "query_random") for M in (25, 50, 100, 200) for m in ("f1_w45", "f1_w46")])
+               for b in ("static", "mmd_only", "adwin_only", "random_query_replay")] + [("stream_injected", "f1_w46", "adaptquic", "static")])
+    add("a1", [("fewshot", m, "arcface", b) for m in ("f1_5way_k5", "f1_all_k5", "auroc_u30_dist", "auroc_u30_protomsp") for b in ("cross_entropy", "triplet", "random_init")])
+    add("a2", [("stream", m, "adapt_lora", b) for m in ("f1_w46", "f1_w47", "bwt") for b in ("adapt_full", "adapt_last")])
+    add("a5", [(f"M{M}", m, "query_entropy", "query_random") for M in (25, 50, 100, 200) for m in ("f1_w46", "f1_w47")])
     add("a6", [("robustness", m, "jitter_on", "jitter_off") for m in ("f1_w45", "f1_w46", "f1_w47", "f1_server_perturbed", "f1_5way_k5")])
-    add("baselines", [(sp, "macro_f1", "adaptquic_proto", b) for sp in ("b44_test", "b45_eval", "b46_eval", "b47_eval") for b in ("rf", "mlp", "cnn1d_e9", "resnet_ce", "arcface_knn_e2")])
+    add("baselines", [(sp, "macro_f1", "adaptquic_proto", b) for sp in ("b44_test", "b45_eval", "b46_eval", "b47_eval") for b in ("rf", "rf_raw", "hgb", "mlp", "cnn1d_e9", "resnet_ce", "arcface_knn")])
     g = rd(cfg, "x3")
     if g is not None:                                                   # A3 gate on/off
         res = [compare(g, "a3", f"indist_u{u}", "openset_f1", "gate_on", "gate_off") for u in (10, 30, 50)]
@@ -71,6 +74,26 @@ def band(ax, x, df, method, label=None, **kw):
     g = df.groupby("x").value; m, s = g.mean(), g.std(ddof=1).fillna(0); n = g.count()
     ci = 1.96 * s / np.sqrt(n); ax.plot(m.index, m.values, marker="o", label=label or method, color=COL.get(method), **kw)
     ax.fill_between(m.index, m - ci, m + ci, alpha=0.18, color=COL.get(method))
+
+
+def drift_fig(cfg, b, setting, name):
+    """Accuracy per stream batch for each detector tier, MMD^2 against its alarm threshold, and confirmed drift / adapter updates."""
+    b = b[b.setting == setting].copy(); b["t"] = b.groupby(["method", "seed"]).cumcount()
+    a = b[b.method == "adaptquic"]; fig, ax = plt.subplots(3, 1, figsize=(10, 7), sharex=True, gridspec_kw=dict(height_ratios=[2, 1.3, 1]))
+    for m in ("static", "adaptquic", "mmd_only", "adwin_only"):
+        if (b.method == m).any(): g = b[b.method == m].groupby("t").acc.mean(); ax[0].plot(g.index, g.values, label=m, color=COL.get(m), lw=1.3)
+    g = a.groupby("t")
+    if "mmd" in a and a.mmd.notna().any(): ax[1].plot(g.mmd.mean().index, g.mmd.mean().values, label="MMD^2 (mean over seeds)")
+    if "mmd_tau" in a and a.mmd_tau.notna().any(): ax[1].plot(g.mmd_tau.mean().index, g.mmd_tau.mean().values, "r--", label="alarm threshold")
+    ax[2].bar(g.confirmed.mean().index, g.confirmed.mean().values, label="confirmed drift"); ax[2].bar(g.updated.mean().index, g.updated.mean().values, width=0.5, alpha=0.6, label="adapter update")
+    first = a[a.seed == a.seed.min()].reset_index(drop=True)
+    for i in range(1, len(first)):
+        if first.phase[i] != first.phase[i - 1]:
+            for x in ax: x.axvline(first.t[i] - 0.5, color="k", lw=0.8, ls="--")
+            ax[0].text(first.t[i], ax[0].get_ylim()[1], first.phase[i], va="top", fontsize=7)
+    ax[0].set_ylabel("batch accuracy"); ax[0].set_title(f"X4 ({'injected W46 shift' if setting == 'stream_injected' else 'natural drift'}): mean over seeds"); ax[1].set_ylabel("MMD^2"); ax[2].set_xlabel("stream batch")
+    for x in ax: x.legend(fontsize=7)
+    save(cfg, fig, name)
 
 
 def cmd_figures(cfg):
@@ -106,7 +129,7 @@ def cmd_figures(cfg):
             up = d[(d.method == "supervised_upper") & (d.metric == "macro_f1")].value
             if j == 2 and len(up): ax[j].axhline(up.mean(), color="k", ls="--", label="supervised upper bound"); ax[j].axhline(up.mean() - 0.05, color="k", ls=":", label="upper bound − 5 pts (Target 1)")
             ax[j].set_title(title); ax[j].set_xlabel("K support flows per class"); ax[j].set_ylabel("macro-F1")
-        ax[2].legend(fontsize=6); save(cfg, fig, "fig04_x2_fewshot")
+        ax[2].legend(fontsize=6, loc="lower right"); save(cfg, fig, "fig04_x2_fewshot")
     d = rd(cfg, "x3")
     if d is not None:
         fig, ax = plt.subplots(1, 4, figsize=(14, 3.2)); fr = cfg["openset"]["fractions"]
@@ -124,25 +147,15 @@ def cmd_figures(cfg):
         ax[3].set_title("A3: open-set macro-F1, gate on vs off"); ax[3].set_xlabel("% unknown flows"); ax[3].legend(fontsize=7); save(cfg, fig, "fig05_x3_openset")
     b = rd(cfg, "x4_batches"); wk = rd(cfg, "x4_weeks")
     if b is not None:
-        fig, ax = plt.subplots(2, 1, figsize=(10, 5.4), gridspec_kw=dict(height_ratios=[2, 1]))
-        b = b[b.setting == "stream"].copy(); b["t"] = b.groupby(["method", "seed"]).cumcount()
-        for m in b.method.unique():
-            g = b[b.method == m]; mm = g.groupby("t").acc.mean(); ax[0].plot(mm.index, mm.values, label=m, color=COL.get(m), lw=1.3)
-        a = b[b.method == "adaptquic"]; al = a.groupby("t").confirmed.mean()
-        ax[1].bar(al.index, al.values, color=COL["adaptquic"], label="adaptquic: fraction of seeds with confirmed drift"); up = a.groupby("t").updated.mean(); ax[1].bar(up.index, up.values, color="#e6a23c", alpha=0.6, width=0.5, label="adapter update")
-        ph = a[a.seed == a.seed.min()].reset_index(drop=True)
-        for i in range(1, len(ph)):
-            if ph.phase[i] != ph.phase[i - 1]:
-                for x in ax: x.axvline(ph.t[i] - 0.5, color="k", lw=0.8, ls="--")
-                ax[0].text(ph.t[i], ax[0].get_ylim()[1], ph.phase[i], va="top", fontsize=7)
-        ax[0].set_ylabel("batch accuracy"); ax[0].legend(fontsize=7, ncol=3); ax[0].set_title("X4: accuracy along the W44→W47 stream (mean over seeds)"); ax[1].set_xlabel("stream batch"); ax[1].legend(fontsize=7); save(cfg, fig, "fig06_x4_drift_stream")
+        drift_fig(cfg, b, "stream", "fig06_x4_drift_stream")
+        if (b.setting == "stream_injected").any(): drift_fig(cfg, b, "stream_injected", "fig06b_x4_injected_stream")
     if wk is not None:
         wk = wk[(wk.setting == "stream") & (wk.phase != "start")]; fig, ax = plt.subplots(figsize=(6, 3.2)); ms_ = wk.method.unique(); w = 0.8 / max(1, len(ms_))
         for i, m in enumerate(ms_):
             q = wk[wk.method == m].groupby("phase").f1_week_eval; ax.bar(np.arange(len(q.mean())) + i * w, q.mean().values, w, yerr=q.std(ddof=1).fillna(0).values, label=m, color=COL.get(m), capsize=2)
         ax.set_xticks(np.arange(len(q.mean())) + 0.4 - w / 2); ax.set_xticklabels(q.mean().index); ax.set_ylabel("macro-F1 on held-out week eval"); ax.legend(fontsize=6); ax.set_title("X4: macro-F1 at the end of each week"); save(cfg, fig, "fig07_x4_week_f1")
     fig, ax = plt.subplots(1, 3, figsize=(12, 3.2)); k = 0
-    for exp, metric, title in (("a1", "f1_5way_k5", "A1: pre-training objective (5-way, K=5)"), ("a2", "f1_w46", "A2: adaptation mechanism (F1 on W46)"), ("a5", "f1_w45", "A5: entropy vs random query (F1 on W45)")):
+    for exp, metric, title in (("a1", "f1_5way_k5", "A1: pre-training objective (5-way, K=5)"), ("a2", "f1_w46", "A2: adaptation mechanism (F1 on W46)"), ("a5", "f1_w46", "A5: entropy vs random query (F1 on injected W46)")):
         d = rd(cfg, exp)
         if d is None: ax[k].axis("off"); k += 1; continue
         g = d[d.metric == metric]
@@ -154,6 +167,21 @@ def cmd_figures(cfg):
             q = g.groupby("method").value; ax[k].bar(range(len(q.mean())), q.mean().values, yerr=q.std(ddof=1).fillna(0).values, capsize=3); ax[k].set_xticks(range(len(q.mean()))); ax[k].set_xticklabels(q.mean().index, rotation=20, fontsize=7)
         ax[k].set_title(title, fontsize=8); ax[k].set_ylabel("macro-F1"); k += 1
     ax[2].legend(fontsize=7); save(cfg, fig, "fig08_ablations")
+    d = rd(cfg, "x5")
+    if d is not None and (d.metric == "macro_f1").any():
+        f = d[d.metric == "macro_f1"].copy(); sp = f.setting.str.split("|", expand=True); f["split"], f["grp"] = sp[0], sp[1]
+        nc = d[d.metric == "n_classes"].copy(); nc["key"] = nc.method + "|" + nc.setting; ncm = nc.groupby("key").value.mean()
+        splits = list(dict.fromkeys(f.split)); fig, ax = plt.subplots(figsize=(8, 3.4)); w = 0.2; i = 0
+        for m in ("adaptquic", "rf"):
+            for grp, hatch in (("main_version", ""), ("other_versions", "//")):
+                g = f[(f.method == m) & (f.grp == grp)].groupby("split").value; xs = np.arange(len(splits)) + i * w
+                ax.bar(xs, [g.mean().get(s_, np.nan) for s_ in splits], w, yerr=[g.std(ddof=1).get(s_, 0) for s_ in splits], color=COL.get(m), hatch=hatch, alpha=0.9 if not hatch else 0.55, label=f"{m}, {grp}", capsize=2)
+                for x_, s_ in zip(xs, splits):
+                    k = f"{m}|{s_}|{grp}"
+                    if k in ncm.index: ax.text(x_, 0.01, f"{int(round(ncm[k]))}", ha="center", fontsize=6, color="white")
+                i += 1
+        ax.set_xticks(np.arange(len(splits)) + 1.5 * w); ax.set_xticklabels(splits); ax.set_ylabel("macro-F1"); ax.set_title("X5: QUIC-version shift (number on bar = classes scored)"); ax.legend(fontsize=6, ncol=2)
+        save(cfg, fig, "fig13_x5_versions")
     z = Path(cfg["paths"]["results"]) / "x6_raw.npz"
     if z.exists():
         r = np.load(z); fig, ax = plt.subplots(figsize=(4.5, 3)); ax.boxplot([r[k] for k in r.files], showfliers=False); ax.set_xticklabels(r.files); ax.axhline(5, color="r", ls="--", label="5 ms target"); ax.set_ylabel("ms / flow (1 thread, batch 1)"); ax.legend(); ax.set_title("X6: per-flow CPU latency"); save(cfg, fig, "fig09_x6_latency")
@@ -163,7 +191,7 @@ def cmd_figures(cfg):
         c = np.load(cm).astype(float); c = c / c.sum(1, keepdims=True).clip(1); fig, ax = plt.subplots(figsize=(5, 4.4)); im = ax.imshow(c, cmap="viridis"); plt.colorbar(im); ax.set_title("Row-normalised confusion, W45 eval (seed 0)"); ax.set_xlabel("predicted"); ax.set_ylabel("true"); save(cfg, fig, "fig10_confusion")
     if a is not None:
         fig, ax = plt.subplots(1, 2, figsize=(9, 3)); g = a[(a.analysis == "occlusion") & (a.split == "b44_test")]; ax[0].bar(g.a, g.value); ax[0].set_title("F1 drop when input is occluded (W44 test)", fontsize=8); ax[0].tick_params(axis="x", rotation=20)
-        g = a[(a.analysis == "flow_length") & (a.split == "b44_test")]; ax[1].bar(g.a, g.value); ax[1].set_title("macro-F1 by total flow length", fontsize=8); save(cfg, fig, "fig11_error_analysis")
+        g = a[(a.analysis == "flow_length") & (a.split == "b44_test")]; ax[1].bar(g.a, g.value); ax[1].set_title("macro-F1 by total flow length", fontsize=8); ax[1].tick_params(axis="x", rotation=15); save(cfg, fig, "fig11_error_analysis")
     print("[figures] saved to", cfg["paths"]["figures"])
 
 
@@ -183,11 +211,11 @@ def cmd_tables(cfg):
         t = g.pivot_table(index=list(by), columns="metric", values="value", aggfunc="first").reset_index(); out.append(f"## {title or exp}\n"); out.append(md_table(t) + "\n")
     summary("baselines", ["macro_f1", "accuracy", "kappa"], title="Baselines (closed set; mean ± sd over seeds)")
     summary("x1", ["macro_f1", "f1_gap"], title="X1: random vs forward-chained split")
-    summary("x2", ["macro_f1"], title="X2: few-shot macro-F1", filt=lambda d: d[d.setting.isin([f"5way_k{k}" for k in cfg["fewshot"]["k_list"]] + [f"all_k{k}" for k in cfg["fewshot"]["k_list"]] + ["all_full"])])
+    summary("x2", ["macro_f1"], title="X2: few-shot macro-F1", filt=lambda d: d[d.setting.isin([f"5way_k{k}" for k in cfg["fewshot"]["k_list"]] + [f"all_k{k}" for k in cfg["fewshot"]["k_list"]] + [f"5way_k{k}_w46" for k in cfg["fewshot"]["k_list"]] + ["all_full"])])
     summary("x3", ["auroc", "aupr", "fpr95", "openset_f1"], title="X3: open-set rejection", filt=lambda d: d[d.setting.str.endswith("u30")])
     summary("x4", ["detected", "detect_delay_flows", "far_control", "far_stable", "far_per_10k", "n_updates", "labels_total", "f1_w44_before", "f1_w44_after", "bwt", "f1_w45", "f1_w46", "f1_w47"], by=("method", "setting"), title="X4: drift detection and recovery")
-    summary("x5", ["macro_f1"], title="X5: QUIC-version shift")
-    summary("x6", ["median_ms", "p95_ms", "p99_ms", "pre_median_ms", "embed_median_ms", "decide_median_ms", "throughput_fps", "size_mb", "peak_rss_mb"], title="X6: CPU latency (1 thread)")
+    summary("x5", ["macro_f1", "n_classes"], title="X5: QUIC-version shift (both groups scored on the same classes)")
+    summary("x6", ["median_ms", "p95_ms", "p99_ms", "pre_median_ms", "embed_median_ms", "decide_median_ms", "throughput_fps", "size_mb", "process_rss_mb", "ms"], title="X6: CPU latency (1 thread)")
     for e in ("a1", "a2", "a5", "a6"):
         d = rd(cfg, e)
         if d is not None: summary(e, sorted(d.metric.unique()), title=f"Ablation {e.upper()}")
